@@ -51,6 +51,8 @@ setup() {
   # find a tunnel on their own, which is what happened.
   grep -qF 'https://' <<<"$output"
   grep -qF 'LAN IP' <<<"$output"
+  # An encrypted team may use any http:// address, so the refusal names the
+  # way to one (#1019).
   grep -qF -- '--e2ee' <<<"$output"
 }
 

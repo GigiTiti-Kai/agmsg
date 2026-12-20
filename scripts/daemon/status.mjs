@@ -20,20 +20,24 @@
 
 import { readPollTimeout } from './log.mjs';
 import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { createConnection } from "node:net";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isAlive } from "./executor.mjs";
 import { readCompletionState, scriptsMismatches } from "./lifecycle.mjs";
 import { openInstallDb } from "./db.mjs";
-import { PROTOCOL_VERSION } from "./control.mjs";
+import { queryDaemon, observeLiveness } from "./heartbeat.mjs";
+export { queryDaemon } from "./heartbeat.mjs";
 import { listCodexRegistrations } from "./channels/codex-queue-store.mjs";
 
 const STARTING_STOPPING_GRACE_MS = 30_000;
 
 // The pure decision. `now` is injectable for tests.
-export function classify({ owner, intent, alive, reachable, lastAttempt }, now = Date.now()) {
+export function classify({ owner, intent, alive, reachable, lastAttempt, heartbeatFresh = false }, now = Date.now()) {
   const desired = intent?.desired ?? null;
+  if (owner.state === "ready" && heartbeatFresh) {
+    return { text: `agmsgd is running (gen ${owner.gen}, version ${owner.version ?? "unknown"}; recent heartbeat)`, exitCode: 0, gen: owner.gen };
+  }
 
   if (desired === "on" && owner.state === "ready" && alive === null) {
     return {
@@ -124,12 +128,14 @@ export function classify({ owner, intent, alive, reachable, lastAttempt }, now =
 
 // Reads install.db read-only and checks the recorded executor's liveness --
 // works whether or not agmsgd is actually running.
-export function readOwnerAndIntentReadOnly(installRoot) {
+export function readOwnerAndIntentReadOnly(installRoot, { checkProcess = true } = {}) {
   const db = openInstallDb(join(installRoot, "run", "install.db"), { readonly: true });
   try {
     const owner = db.prepare("SELECT * FROM daemon_owner").get();
     const intent = db.prepare("SELECT * FROM daemon_intent").get();
-    const lastAttempt = db.prepare("SELECT at, reason FROM daemon_start_attempts WHERE at > ? ORDER BY at DESC, rowid DESC LIMIT 1").get(owner.last_end_at ?? "");
+    // Newer than both the last end and this owner's own claim: a running owner has
+    // no last end, so the claim bounds the refusals that can explain this state.
+    const lastAttempt = db.prepare("SELECT at, reason FROM daemon_start_attempts WHERE at > MAX(?, ?) ORDER BY at DESC, rowid DESC LIMIT 1").get(owner.last_end_at ?? "", owner.started_at ?? "");
     let codexPending = [];
     try {
       codexPending = db.prepare("SELECT seat, created_at, children FROM beta_codex_queue WHERE state='pending' ORDER BY created_at, id").all();
@@ -144,53 +150,16 @@ export function readOwnerAndIntentReadOnly(installRoot) {
     } catch (error) {
       if (!String(error?.message ?? "").includes("no such table")) throw error;
     }
+    const installId = db.prepare("SELECT install_id FROM meta").get()?.install_id;
     const alive =
-      owner.state === "none" || owner.executor_pid == null
+      !checkProcess || owner.state === "none" || owner.executor_pid == null
         ? null
         : isAlive({ pid: owner.executor_pid, bootId: owner.executor_boot_id, startedAt: owner.executor_started_at });
-    return { owner, intent, alive, codexPending, codexExpired, lastAttempt };
+    return { owner, intent, alive, codexPending, codexExpired, lastAttempt, installId };
   } finally {
     db.close();
   }
 }
-
-// One hello + one request round trip against the recorded socket, with a short
-// deadline -- a prober must never hang the CLI command it backs. Resolves to
-// the response object, or null when there was none in time.
-export function queryDaemon(socketPath, type, timeoutMs = 2000) {
-  return new Promise((resolve) => {
-    const socket = createConnection(socketPath);
-    let buf = "";
-    const done = (result) => {
-      socket.destroy();
-      resolve(result);
-    };
-    const timer = setTimeout(() => done(null), timeoutMs);
-    socket.on("connect", () => {
-      socket.write(`${JSON.stringify({ type: "hello", protocol: PROTOCOL_VERSION, role: "control" })}\n`);
-      socket.write(`${JSON.stringify({ type })}\n`);
-    });
-    socket.on("data", (chunk) => {
-      buf += chunk.toString("utf8");
-      for (const line of buf.split("\n")) {
-        if (!line.startsWith("{")) continue;
-        let msg;
-        try { msg = JSON.parse(line); } catch { continue; }
-        if (msg?.type === type) {
-          clearTimeout(timer);
-          done(msg);
-          return;
-        }
-      }
-    });
-    socket.on("error", () => {
-      clearTimeout(timer);
-      done(null);
-    });
-  });
-}
-
-const probeSocket = async (socketPath, timeoutMs = 2000) => (await queryDaemon(socketPath, "status", timeoutMs)) !== null;
 
 // What the running agmsgd last observed about its seats. It keeps that in
 // memory only, so it is asked each time; with no running agmsgd there is
@@ -199,7 +168,7 @@ const probeSocket = async (socketPath, timeoutMs = 2000) => (await queryDaemon(s
 export async function readSeatsFromDaemon(owner, alive, timeoutMs = 2000) {
   if (owner?.state !== "ready" || !owner.socket || alive === false) return { state: "daemon_not_running" };
   const response = await queryDaemon(owner.socket, "seats", timeoutMs);
-  if (response !== null) return { state: "ok", codex: response.codex, claude_code: response.claude_code };
+  if (response !== null) return { state: "ok", codex: response.codex, claude_code: response.claude_code, terminal_poke: response.terminal_poke, grok_queue: response.grok_queue };
   // No answer from a process that is known to be alive is "did not answer"; if
   // even its liveness cannot be confirmed (an old record without a boot id),
   // that is what is reported, not "stopped".
@@ -214,8 +183,9 @@ function formatSeatsNotice(seats) {
   if (seats.state === "daemon_not_running") return "Seats: agmsgd is not running; there is no seat state to show.\n";
   if (seats.state === "no_answer") return "Seats: agmsgd is running but did not answer in time; there is no seat state to show.\n";
   if (seats.state === "liveness_unconfirmed") return "Seats: agmsgd's process could not be confirmed to be running, so its seat state was not fetched.\n";
-  const unpolled = ["codex", "claude_code"].filter((key) => seats[key]?.polled === false);
-  if (unpolled.length === 2) return "Seats: agmsgd has not finished its first poll yet; seat state appears after it.\n";
+  const channelKeys = ["codex", "claude_code", "terminal_poke", "grok_queue"];
+  const unpolled = channelKeys.filter((key) => seats[key]?.polled === false);
+  if (unpolled.length === channelKeys.length) return "Seats: agmsgd has not finished its first poll yet; seat state appears after it.\n";
   return "";
 }
 
@@ -227,9 +197,9 @@ async function main() {
     process.stderr.write("usage: status.mjs <installRoot>\n");
     process.exit(2);
   }
-  let owner, intent, alive, codexPending, codexExpired, lastAttempt;
+  let owner, intent, alive, codexPending, codexExpired, lastAttempt, installId;
   try {
-    ({ owner, intent, alive, codexPending, codexExpired, lastAttempt } = readOwnerAndIntentReadOnly(installRoot));
+    ({ owner, intent, alive, codexPending, codexExpired, lastAttempt, installId } = readOwnerAndIntentReadOnly(installRoot, { checkProcess: false }));
   } catch (error) {
     // An input that can be detected as an error is reported at
     // that entry point, with a nonzero exit -- not a raw stack trace, and
@@ -237,13 +207,24 @@ async function main() {
     process.stderr.write(`agmsgd status: could not read install.db: ${error.message}\n`);
     process.exit(1);
   }
-  const reachable = owner.state === "ready" && owner.socket ? await probeSocket(owner.socket) : false;
-  const result = classify({ owner, intent, alive, reachable, lastAttempt });
+  const liveness = await observeLiveness(installRoot, { owner, installId });
+  const reachable = liveness.source === 'socket';
+  if (liveness.running) alive = true;
+  // The heartbeat check already proved this owner's executor gone; asking the
+  // same pid again would only repeat that (on Windows, more powershell calls).
+  else if (liveness.heartbeat?.state === 'contradicted') alive = false;
+  else if (owner.state !== 'none' && owner.executor_pid != null) {
+    try { alive = isAlive({ pid: owner.executor_pid, bootId: owner.executor_boot_id, startedAt: owner.executor_started_at }); }
+    catch { alive = null; } // Caller restrictions cannot refute a socket/heartbeat.
+  }
+  const result = classify({ owner, intent, alive, reachable, lastAttempt, heartbeatFresh: liveness.source === 'heartbeat' });
   const seatState = reachable
     ? await readSeatsFromDaemon(owner, alive)
     : { state: owner.state !== "ready" || alive === false ? "daemon_not_running" : alive === null ? "liveness_unconfirmed" : "no_answer" };
   const codexSeats = inventoryOf(seatState, "codex");
   const claudeCodeSeats = inventoryOf(seatState, "claude_code");
+  const terminalPokeSeats = inventoryOf(seatState, "terminal_poke");
+  const grokQueueSeats = inventoryOf(seatState, "grok_queue");
 
   // The CLI suppresses Node's ExperimentalWarning category for managed SQLite
   // usage. Ordinary warnings and errors are still surfaced.
@@ -263,7 +244,7 @@ async function main() {
   const pollTimeout = readPollTimeout(installRoot);
   const pollText = pollTimeout ? `Last poll timeout: ${pollTimeout.channel ?? 'unknown'} ${pollTimeout.seat ?? ''} ${pollTimeout.reason} (${pollTimeout.at ?? 'unknown time'})\n` : '';
   process.stdout.write(
-    json ? `${JSON.stringify({ ...result, poll_timeout: pollTimeout, install_verify_warning: installVerifyWarning, codex_seats: codexSeats, claude_code_seats: claudeCodeSeats, codex_pending: codexPending, codex_expired: codexExpired, node_sqlite_experimental: true, node_version: process.version })}\n` : `${result.text}\n${formatInstallVerifyWarning(installVerifyWarning)}${pollText}${formatSeatsNotice(seatState)}${formatSkippedTeams("Claude Code", claudeCodeSeats)}${formatSkippedTeams("Codex", codexSeats)}${formatClaudeSeats(claudeCodeSeats, all)}${formatUnregisteredPending(installRoot, codexPending, all)}`,
+    json ? `${JSON.stringify({ ...result, poll_timeout: pollTimeout, install_verify_warning: installVerifyWarning, codex_seats: codexSeats, claude_code_seats: claudeCodeSeats, terminal_poke_seats: terminalPokeSeats, grok_queue_seats: grokQueueSeats, codex_pending: codexPending, codex_expired: codexExpired, node_sqlite_experimental: true, node_version: process.version })}\n` : `${result.text}\n${formatInstallVerifyWarning(installVerifyWarning)}${pollText}${formatSeatsNotice(seatState)}${formatSkippedTeams("Claude Code", claudeCodeSeats)}${formatSkippedTeams("Codex", codexSeats)}${formatSkippedTeams("Terminal poke", terminalPokeSeats)}${formatSkippedTeams("Grok queue", grokQueueSeats)}${formatClaudeSeats(claudeCodeSeats, all)}${formatTerminalPokeSeats(terminalPokeSeats, all)}${formatGrokQueueSeats(grokQueueSeats, all)}${formatUnregisteredPending(installRoot, codexPending, all)}`,
   );
   process.exitCode = result.exitCode;
 }
@@ -361,6 +342,181 @@ function formatClaudeSeats(inventory, all) {
     lines.push(`Claude Code ${label}: last daemon observation: ${seat.state}${seat.reason ? ` (${seat.reason})` : ""}`);
   }
   if (omitted) lines.push(`Claude Code seats: ${omitted} unavailable destination records hidden. View them with: agmsg daemon status --all`);
+  return lines.length ? `${lines.join("\n")}\n` : "";
+}
+
+// Terminal-poke's own status vocabulary: notified / pending: <reason> /
+// no pane / cannot reach. A seat this channel never reached at all (no
+// native channel AND no pane to poke) is never hidden behind --all, same
+// as the class-D "cannot deliver" rule every other channel follows.
+function terminalPokeReasonText(reason) {
+  if (!reason) return "";
+  const notReady = /^not_ready:(.+)$/.exec(reason);
+  if (notReady) return `seat is not ready (${notReady[1]})`;
+  // The readiness check could not even run the terminal's CLI: agmsgd's own
+  // PATH lacks it (scripts/daemon/tool-path.mjs records it on start).
+  const noCli = /^unknown:([a-z0-9_-]+)_not_on_path$/.exec(reason);
+  if (noCli) return `agmsgd cannot find ${noCli[1]} on its PATH (from a shell where ${noCli[1]} works, run agmsg daemon stop, then agmsg daemon start)`;
+  const unknown = /^unknown:(.+)$/.exec(reason);
+  if (unknown) return `readiness could not be checked (${unknown[1]})`;
+  if (reason === "input_in_progress") return "input in progress (retrying)";
+  if (reason === "input_box_not_found") return "input box not found (#1391)";
+  if (reason === "terminal_unreachable") return "terminal unreachable";
+  if (reason === "pane_cannot_receive") return "pane cannot receive";
+  return reason;
+}
+
+function formatTerminalPokeSeats(inventory, all) {
+  let omitted = 0;
+  const lines = [];
+  for (const seat of inventory?.seats ?? []) {
+    if (/^team_roster_/.test(seat.reason ?? "") && seat.seat.endsWith(',""]')) continue;
+    let label;
+    try { label = JSON.parse(seat.seat).join("/"); } catch { label = "unidentified seat"; }
+    const chosen = /^delivery_chosen_([a-z]+)$/.exec(seat.reason ?? "")?.[1];
+    if (chosen) {
+      lines.push(`Terminal poke ${label}: ${chosen === "monitor" ? "monitor (legacy)" : chosen} chosen; agmsgd does not deliver here`);
+      continue;
+    }
+    if (seat.reason === "poke_delivery_opted_out") {
+      if (!all) { omitted += 1; continue; }
+      lines.push(`Terminal poke ${label}: this type opted out of terminal poke (poke_delivery=no)`);
+      continue;
+    }
+    const unverified = /^no_verified_input_box:(.+)$/.exec(seat.reason ?? "")?.[1];
+    if (unverified) {
+      lines.push(`Terminal poke ${label}: agmsgd cannot reach this seat yet: no verified input-box check for type ${unverified}`);
+      continue;
+    }
+    if (seat.state === "notified") {
+      lines.push(`Terminal poke ${label}: notified via terminal poke`);
+      continue;
+    }
+    if (seat.reason === "no_pane" || seat.reason === "seat_registration_missing") {
+      lines.push(`Terminal poke ${label}: agmsgd cannot reach this seat (no native channel, no pane)`);
+      continue;
+    }
+    const shared = /^ambiguous:seats_without_pane:(.+?) pane:(.+)$/.exec(seat.reason ?? "");
+    if (shared) {
+      lines.push(`Terminal poke ${label}: agmsgd cannot reach this seat: ${shared[2]} runs this seat's agent, but ${shared[1]} (same type and project, no pane recorded) could be the one in it; run an agmsg command from the right pane so it is recorded`);
+      continue;
+    }
+    const ambiguous = /^ambiguous:(.+)$/.exec(seat.reason ?? "")?.[1];
+    if (ambiguous) {
+      lines.push(`Terminal poke ${label}: agmsgd cannot reach this seat: more than one pane runs this seat's agent in its project (${ambiguous}); run an agmsg command from the right one so it is recorded`);
+      continue;
+    }
+    if (seat.reason === "pane_gone") {
+      lines.push(`Terminal poke ${label}: pane gone`);
+      continue;
+    }
+    if (seat.reason === "driver_unsupported") {
+      lines.push(`Terminal poke ${label}: agmsgd cannot reach this seat (its terminal has no poke path)`);
+      continue;
+    }
+    if (seat.state === "pending") {
+      lines.push(`Terminal poke ${label}: pending: ${terminalPokeReasonText(seat.reason)}`);
+      continue;
+    }
+    if (!all && seat.state === "addressable") { omitted += 1; continue; }
+    lines.push(`Terminal poke ${label}: last daemon observation: ${seat.state}${seat.reason ? ` (${seat.reason})` : ""}`);
+  }
+  if (omitted) lines.push(`Terminal poke seats: ${omitted} unavailable destination records hidden. View them with: agmsg daemon status --all`);
+  return lines.length ? `${lines.join("\n")}\n` : "";
+}
+
+function formatGrokQueueSeats(inventory, all) {
+  let omitted = 0;
+  const lines = [];
+  for (const seat of inventory?.seats ?? []) {
+    if (/^team_roster_/.test(seat.reason ?? "") && seat.seat.endsWith(',""]')) continue;
+    let label;
+    try { label = JSON.parse(seat.seat).join("/"); } catch { label = "unidentified seat"; }
+    const chosen = /^delivery_chosen_([a-z]+)$/.exec(seat.reason ?? "")?.[1];
+    if (chosen) {
+      lines.push(`Grok queue ${label}: ${chosen === "monitor" ? "monitor (legacy)" : chosen} chosen; agmsgd does not deliver here`);
+      continue;
+    }
+    // Observational socket-permission warning (never a refusal reason, see
+    // the channel's own comment, §10/2026-10-31): rides alongside the
+    // normal notified/addressable reason text rather than its own state.
+    const permsSuffix = seat.reason === "socket_dir_perms_lax"
+      ? " (warning: the leader socket's directory is readable/writable by group or other -- recommend chmod 700 on it)"
+      : "";
+    if (seat.state === "notified") {
+      lines.push(`Grok queue ${label}: notified via grok queue${permsSuffix}`);
+      continue;
+    }
+    // review on #1979, finding (1): any witness-failure reason can carry a
+    // recorded pending reason as a "<base>:<text>" suffix, not only
+    // not_registered_for_agmsgd -- a present-but-stale witness (e.g.
+    // process_gone from an old, now-dead session whose own recovery
+    // attempt also failed) must not keep masking a newer, more specific
+    // reason either. Shown unconditionally, never behind --all: unlike
+    // the generic "haven't chosen agmsgd yet" state just below, this is a
+    // seat whose hooks genuinely tried and came up empty (Linux
+    // real-machine round, 2026-11-15) -- an actionable finding, not a
+    // routine, expected-forever absence.
+    const pendingWitnessReason = /^(?:not_registered_for_agmsgd|process_gone|witness_malformed|witness_incomplete|leader_socket_unknown):(.+)$/.exec(seat.reason ?? "")?.[1];
+    if (pendingWitnessReason) {
+      lines.push(`Grok queue ${label}: agmsgd cannot reach this seat: ${pendingWitnessReason}`);
+      continue;
+    }
+    if (seat.reason === "not_registered_for_agmsgd" || seat.reason === "seat_registration_missing") {
+      if (!all) { omitted += 1; continue; }
+      lines.push(`Grok queue ${label}: agmsgd cannot reach this seat yet (not on agmsgd delivery, or no SessionStart has run)`);
+      continue;
+    }
+    if (seat.reason === "process_gone") {
+      lines.push(`Grok queue ${label}: session process gone`);
+      continue;
+    }
+    if (seat.reason === "first_turn_pending") {
+      lines.push(`Grok queue ${label}: pending: on the welcome screen, delivered after its first turn ends (a --resume/--continue session is not held)`);
+      continue;
+    }
+    if (seat.reason === "leader_socket_unknown") {
+      const grokConfig = join(process.env.GROK_HOME || join(homedir(), ".grok"), "config.toml");
+      // Same reading as the hooks' own scan: the bare [cli] table's use_leader
+      // only. "on" / "off" are said only when the file was read; otherwise
+      // neither is claimed.
+      let leaderCfg = "unread";
+      try {
+        let inCli = false;
+        const text = readFileSync(grokConfig, "utf8");
+        leaderCfg = "off";
+        for (const line of text.split("\n")) {
+          if (/^[ \t]*\[[^\]]*\][ \t\r]*(#.*)?$/.test(line)) { inCli = /^[ \t]*\[[ \t]*cli[ \t]*\][ \t\r]*(#.*)?$/.test(line); continue; }
+          const m = inCli && /^[ \t]*use_leader[ \t]*=[ \t]*([^ \t\r#]*)/.exec(line);
+          if (m) { leaderCfg = m[1] === "true" ? "on" : "off"; break; }
+        }
+      } catch { /* leaderCfg stays "unread" */ }
+      if (leaderCfg === "on") {
+        lines.push(`Grok queue ${label}: agmsgd cannot reach this seat: use_leader is on in ${grokConfig} but no grok leader was found for this session (restart the grok session)`);
+      } else if (leaderCfg === "unread") {
+        lines.push(`Grok queue ${label}: agmsgd cannot reach this seat: no grok leader was found for this session, and ${grokConfig} could not be read to tell whether use_leader is on (restart the grok session)`);
+      } else {
+        lines.push(`Grok queue ${label}: agmsgd cannot reach this seat: grok is not running in leader mode (set use_leader = true under [cli] in ${grokConfig}, or start grok with --leader, then restart the grok session)`);
+      }
+      continue;
+    }
+    const notRunning = /^leader_not_running:(.+)$/.exec(seat.reason ?? "")?.[1];
+    if (notRunning) {
+      lines.push(`Grok queue ${label}: pending: grok's leader is not running at ${notRunning} (restart the grok session)`);
+      continue;
+    }
+    if (seat.state === "pending") {
+      lines.push(`Grok queue ${label}: pending: ${seat.reason || "unknown"}`);
+      continue;
+    }
+    if (!all && seat.state === "addressable" && !permsSuffix) { omitted += 1; continue; }
+    if (seat.state === "addressable") {
+      lines.push(`Grok queue ${label}: addressable${permsSuffix}`);
+      continue;
+    }
+    lines.push(`Grok queue ${label}: last daemon observation: ${seat.state}${seat.reason ? ` (${seat.reason})` : ""}`);
+  }
+  if (omitted) lines.push(`Grok queue seats: ${omitted} unavailable destination records hidden. View them with: agmsg daemon status --all`);
   return lines.length ? `${lines.join("\n")}\n` : "";
 }
 

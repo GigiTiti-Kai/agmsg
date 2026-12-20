@@ -8,13 +8,25 @@ set -euo pipefail
 # but only when explicitly asked for.
 #
 # Usage:
-#   ./uninstall.sh                    # This install only (confirms each step)
+#   ./uninstall.sh                    # This install only (asks before removing anything)
 #   ./uninstall.sh --yes              # This install only, no confirmation
 #   ./uninstall.sh --keep-data        # Remove skill but keep DB and teams
 #   ./uninstall.sh --all              # Every agmsg install on the machine
 #                                     # (one combined confirmation, unless --yes)
 
-AGENTS_DIR="$HOME/.agents"
+# Mirrors install.sh's own AGMSG_INSTALL_HOME: relocates the command/skill
+# destinations this script removes from (see install.sh's own top-of-file
+# comment for the full list and what is deliberately excluded -- CLAUDE_CONFIG_DIR,
+# an explicit CODEX_HOME, and the install's runtime state root under
+# AGMSG_HOME/~/.agmsg, which this does not move). With CODEX_HOME unset the Codex
+# config follows it, the same selection install.sh used (#2059). Unset, this is
+# $HOME, byte-for-byte the prior behavior for those destinations.
+INSTALL_HOME="${AGMSG_INSTALL_HOME:-$HOME}"
+# How the messages below name a location under INSTALL_HOME: "~" when it is the
+# default (the text these messages always had), the real path once
+# AGMSG_INSTALL_HOME relocates it.
+INSTALL_HOME_SHOWN="${AGMSG_INSTALL_HOME:-~}"
+AGENTS_DIR="$INSTALL_HOME/.agents"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 AGMSG_INSTALL_OP_RECOVERY_SOURCE=""
 if [ -e "$SCRIPT_DIR/run/install-op-incomplete.json" ] || [ -L "$SCRIPT_DIR/run/install-op-incomplete.json" ]; then
@@ -86,7 +98,7 @@ while [[ $# -gt 0 ]]; do
       echo "  --yes, -y       Remove without confirmation"
       echo "  --keep-data     Remove skill but keep DB and team configs"
       echo "  --all           Remove every agmsg install on the machine"
-      echo "  --cmd <name>    Select one installation under ~/.agents/skills"
+      echo "  --cmd <name>    Select one installation under $INSTALL_HOME_SHOWN/.agents/skills"
       echo "  --recover <id>  Clear a verified incomplete operation, then continue uninstall"
       exit 0
       ;;
@@ -422,26 +434,26 @@ _uninstall_one() {
   fi
 
   # --- Remove Claude Code global command ---
-  local CC_CMD="$HOME/.claude/commands/$SKILL_NAME.md"
+  local CC_CMD="$INSTALL_HOME/.claude/commands/$SKILL_NAME.md"
   if [ -f "$CC_CMD" ]; then
     _uninstall_checked_rm "$CC_CMD" || return 1
-    echo "  - removed /$SKILL_NAME from ~/.claude/commands/"
+    echo "  - removed /$SKILL_NAME from $INSTALL_HOME_SHOWN/.claude/commands/"
     REMOVED=true
   fi
 
   # --- Remove Copilot CLI skill ---
-  local COPILOT_SKILL="$HOME/.copilot/skills/$SKILL_NAME"
+  local COPILOT_SKILL="$INSTALL_HOME/.copilot/skills/$SKILL_NAME"
   if [ -d "$COPILOT_SKILL" ]; then
     _uninstall_checked_rm -rf "$COPILOT_SKILL" || return 1
-    echo "  - removed /$SKILL_NAME skill from ~/.copilot/skills/"
+    echo "  - removed /$SKILL_NAME skill from $INSTALL_HOME_SHOWN/.copilot/skills/"
     REMOVED=true
   fi
 
   # --- Remove Antigravity skill ---
-  local ANTIGRAVITY_SKILL="$HOME/.gemini/config/skills/$SKILL_NAME"
+  local ANTIGRAVITY_SKILL="$INSTALL_HOME/.gemini/config/skills/$SKILL_NAME"
   if [ -d "$ANTIGRAVITY_SKILL" ]; then
     _uninstall_checked_rm -rf "$ANTIGRAVITY_SKILL" || return 1
-    echo "  - removed /$SKILL_NAME skill from ~/.gemini/config/skills/"
+    echo "  - removed /$SKILL_NAME skill from $INSTALL_HOME_SHOWN/.gemini/config/skills/"
     REMOVED=true
   fi
 
@@ -579,9 +591,9 @@ _uninstall_one() {
   # difference (review).
   local _dedicated_dir_label _dedicated_dir _dedicated_label
   for _dedicated_dir_label in \
-    "$HOME/.config/opencode/skills/$SKILL_NAME|OpenCode" \
-    "$HOME/.hermes/skills/$SKILL_NAME|Hermes" \
-    "$HOME/.grok/skills/$SKILL_NAME|Grok Build"
+    "$INSTALL_HOME/.config/opencode/skills/$SKILL_NAME|OpenCode" \
+    "$INSTALL_HOME/.hermes/skills/$SKILL_NAME|Hermes" \
+    "$INSTALL_HOME/.grok/skills/$SKILL_NAME|Grok Build"
   do
     _dedicated_dir="${_dedicated_dir_label%%|*}"
     _dedicated_label="${_dedicated_dir_label#*|}"
@@ -657,6 +669,12 @@ _uninstall_one() {
     fi
     if [ -n "$STATE_PARENT" ] && [ -f "$STATE_PARENT/.owner" ]; then
       rm -f "$STATE_PARENT/.owner"
+    fi
+    # The state's run/ and the state root itself are left empty by the lines
+    # above unless an old-layout lock database is still in run/ (#2072).
+    if [ -n "$STATE_PARENT" ]; then
+      rmdir "$STATE_PARENT/run" 2>/dev/null || true
+      rmdir "$STATE_PARENT" 2>/dev/null || true
     fi
     rmdir "$SKILL_DIR" 2>/dev/null || true
     unset _left
@@ -836,6 +854,28 @@ else
     done
   fi
   echo ""
+
+  # Asked here, before anything is removed (#2044). The question used to sit
+  # inside _uninstall_one, after the commands, hooks, skill copies and shims
+  # were already gone and before the Codex writable_roots and the other skill
+  # files went whatever the answer: "n", or no answer at all (stdin from
+  # /dev/null), still left the install without its commands and hooks.
+  # The same two questions --all asks: the install, then separately its data.
+  if [ "$AUTO_YES" != true ]; then
+    echo "  This removes its slash command and hooks in every joined project, its"
+    echo "  skill copies and launcher shims, its Codex writable_roots entries and"
+    echo "  its skill directory."
+    if ! confirm "Remove $(basename "$SELF_SKILL_DIR")?"; then
+      echo "  Aborted. Nothing was changed."
+      echo ""
+      exit 0
+    fi
+    if [ "$KEEP_DATA" != true ] && ! confirm "Also remove its DB (message history) and teams?"; then
+      KEEP_DATA=true
+    fi
+    # Both answers are in: _uninstall_one must not ask again.
+    AUTO_YES=true
+  fi
 
   _uninstall_one "$SELF_SKILL_DIR"
 

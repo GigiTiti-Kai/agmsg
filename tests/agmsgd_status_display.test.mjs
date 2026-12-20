@@ -1,3 +1,8 @@
+// A fixture never inherits the developer's terminal or agent session (#2046):
+// every child of this file starts outside any pane, with self-naming off.
+import { isolateTerminalEnv } from "./fixture-env.mjs";
+isolateTerminalEnv();
+
 import assert from 'node:assert/strict';
 import { chmodSync, cpSync, mkdirSync, mkdtempSync, existsSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -37,23 +42,23 @@ function fixture(t) {
 // block this one while they run): answers hello, then status, or seats with
 // the rows given, or never answers seats when `mode` is "silent". The install
 // record is set to point at it, as a running daemon's would.
-async function fakeDaemon(t, { root, db }, { codex = [], mode = 'answer' } = {}) {
+async function fakeDaemon(t, { root, db }, { codex = [], terminalPoke = [], grokQueue = [], mode = 'answer' } = {}) {
   const socket = join(root, 'run/d.sock');
   const child = spawn(process.execPath, ['-e', `
     const net = require('node:net');
-    const [socket, mode, rows] = process.argv.slice(1);
+    const [socket, mode, rows, tpRows, gqRows] = process.argv.slice(1);
     net.createServer((c) => { let b = '', n = 0;
       c.on('data', (d) => { b += d; let i;
         while ((i = b.indexOf('\\n')) >= 0) { const msg = JSON.parse(b.slice(0, i)); b = b.slice(i + 1); n += 1;
           if (msg.type === 'hello') c.write(JSON.stringify({ type: 'hello_ok' }) + '\\n');
-          else if (msg.type === 'status') { c.write(JSON.stringify({ type: 'status', ok: true }) + '\\n'); c.end(); }
+          else if (msg.type === 'status') { c.write(JSON.stringify({ type: 'status', ok: true, gen: 1 }) + '\\n'); c.end(); }
           else if (msg.type === 'seats' && mode !== 'silent') {
-            c.write(JSON.stringify({ type: 'seats', codex: { polled: true, seats: JSON.parse(rows) }, claude_code: { polled: true, seats: [] } }) + '\\n'); c.end(); } } });
+            c.write(JSON.stringify({ type: 'seats', codex: { polled: true, seats: JSON.parse(rows) }, claude_code: { polled: true, seats: [] }, terminal_poke: { polled: true, seats: JSON.parse(tpRows) }, grok_queue: { polled: true, seats: JSON.parse(gqRows) } }) + '\\n'); c.end(); } } });
     }).listen(socket, () => console.log('up'));
-  `, socket, mode, JSON.stringify(codex)], { stdio: ['ignore', 'pipe', 'inherit'] });
+  `, socket, mode, JSON.stringify(codex), JSON.stringify(terminalPoke), JSON.stringify(grokQueue)], { stdio: ['ignore', 'pipe', 'inherit'] });
   t.after(() => child.kill());
   await new Promise((resolve) => child.stdout.once('data', resolve));
-  db.prepare("UPDATE daemon_owner SET state='ready', socket=?, executor_pid=?, executor_boot_id=?").run(socket, child.pid, bootId());
+  db.prepare("UPDATE daemon_owner SET gen=1, state='ready', socket=?, executor_pid=?, executor_boot_id=?").run(socket, child.pid, bootId());
   db.prepare("UPDATE daemon_intent SET desired='on'").run();
   db.prepare("UPDATE meta SET node_path=?").run(process.execPath);
   return child;
@@ -195,6 +200,124 @@ test('with agmsgd running but silent on seats, status says it did not answer', a
 test('multiple project registrations produce one seat line', t => {
   const { status } = fixture(t);
   assert.equal(status().split('\n').filter(line => line.startsWith('Codex test/alice:')).length, 1);
+});
+
+test('terminal-poke seats are shown with the channel\'s own status vocabulary', async t => {
+  const f = fixture(t);
+  await fakeDaemon(t, f, {
+    terminalPoke: [
+      { seat: JSON.stringify(['test', 'agy1']), state: 'notified', reason: '' },
+      { seat: JSON.stringify(['test', 'g1']), state: 'pending', reason: 'not_ready:agent_status_blocked' },
+      { seat: JSON.stringify(['test', 'g2']), state: 'unaddressable', reason: 'no_pane' },
+      { seat: JSON.stringify(['test', 'g3']), state: 'unaddressable', reason: 'pane_gone' },
+      { seat: JSON.stringify(['test', 'g4']), state: 'unaddressable', reason: 'no_verified_input_box:gemini' },
+      { seat: JSON.stringify(['test', 'g5']), state: 'pending', reason: 'unknown:herdr_not_on_path' },
+    ],
+  });
+  const text = await runAsync(f.root);
+  assert.match(text, /Terminal poke test\/agy1: notified via terminal poke/);
+  assert.match(text, /Terminal poke test\/g1: pending: seat is not ready \(agent_status_blocked\)/);
+  assert.match(text, /Terminal poke test\/g2: agmsgd cannot reach this seat \(no native channel, no pane\)/);
+  assert.match(text, /Terminal poke test\/g3: pane gone/);
+  // scope decision (2026-11-14): a type with no real-pane-verified
+  // input-box marker is shown, never silently hidden, even without --all.
+  assert.match(text, /Terminal poke test\/g4: agmsgd cannot reach this seat yet: no verified input-box check for type gemini/);
+  // A resident agmsgd whose PATH lacks the pane's terminal CLI says which
+  // CLI and what to do, not a generic "could not be checked".
+  assert.match(text, /Terminal poke test\/g5: pending: agmsgd cannot find herdr on its PATH \(from a shell where herdr works, run agmsg daemon stop, then agmsg daemon start\)/);
+});
+
+test('terminal poke: an ambiguous seat names its candidate panes', async t => {
+  const f = fixture(t);
+  await fakeDaemon(t, f, {
+    terminalPoke: [{ seat: JSON.stringify(['test', 'agy1']), state: 'unaddressable', reason: 'ambiguous:herdr:/s:w1:p1 herdr:/s:w1:p2' },
+      { seat: JSON.stringify(['test', 'agy3']), state: 'unaddressable', reason: 'ambiguous:seats_without_pane:test/agy4 pane:herdr:/s:w1:p9' }],
+  });
+  const text = await runAsync(f.root);
+  assert.match(text, /Terminal poke test\/agy1: agmsgd cannot reach this seat: more than one pane runs this seat's agent in its project \(herdr:\/s:w1:p1 herdr:\/s:w1:p2\)/);
+  assert.match(text, /test\/agy3: .*herdr:\/s:w1:p9 runs this seat's agent, but test\/agy4 \(same type and project, no pane recorded\) could be the one in it/);
+});
+
+test('grok queue seats are shown with the channel\'s own status vocabulary', async t => {
+  const f = fixture(t);
+  await fakeDaemon(t, f, {
+    grokQueue: [
+      { seat: JSON.stringify(['test', 'ga1']), state: 'notified', reason: '' },
+      { seat: JSON.stringify(['test', 'ga2']), state: 'notified', reason: 'socket_dir_perms_lax' },
+      { seat: JSON.stringify(['test', 'ga3']), state: 'unaddressable', reason: 'process_gone' },
+      { seat: JSON.stringify(['test', 'ga4']), state: 'unaddressable', reason: 'first_turn_pending' },
+      { seat: JSON.stringify(['test', 'ga5']), state: 'pending', reason: 'nudge_timeout' },
+      { seat: JSON.stringify(['test', 'ga6']), state: 'unaddressable', reason: "leader_socket_unknown:could not list processes to find grok's leader (ps exit 1: denied)" },
+    ],
+  });
+  const text = await runAsync(f.root);
+  assert.match(text, /Grok queue test\/ga1: notified via grok queue$/m);
+  assert.match(text, /Grok queue test\/ga2: notified via grok queue \(warning: the leader socket's directory is readable\/writable by group or other/);
+  assert.match(text, /Grok queue test\/ga3: session process gone/);
+  assert.match(text, /Grok queue test\/ga4: pending: on the welcome screen, delivered after its first turn ends/);
+  assert.match(text, /Grok queue test\/ga5: pending: nudge_timeout/);
+  // An empty socket the hooks could not vouch for shows why, not "not in leader mode".
+  assert.match(text, /Grok queue test\/ga6: agmsgd cannot reach this seat: could not list processes to find grok's leader \(ps exit 1: denied\)/);
+});
+
+test('grok queue: an empty leader socket says use_leader on, off, in another table, or unreadable apart', async t => {
+  const f = fixture(t);
+  const home = join(f.root, 'grokhome');
+  mkdirSync(home);
+  const prior = process.env.GROK_HOME;
+  process.env.GROK_HOME = home;
+  t.after(() => { if (prior === undefined) delete process.env.GROK_HOME; else process.env.GROK_HOME = prior; });
+  await fakeDaemon(t, f, {
+    grokQueue: [{ seat: JSON.stringify(['test', 'gl1']), state: 'unaddressable', reason: 'leader_socket_unknown' }],
+  });
+  const say = async cfg => {
+    if (cfg === null) rmSync(join(home, 'config.toml'), { force: true });
+    else writeFileSync(join(home, 'config.toml'), cfg);
+    return runAsync(f.root);
+  };
+  assert.match(await say('[cli]\nuse_leader = true\n'), /gl1: agmsgd cannot reach this seat: use_leader is on in .* but no grok leader was found/);
+  assert.match(await say('[cli]\nuse_leader = false\n'), /gl1: agmsgd cannot reach this seat: grok is not running in leader mode/);
+  // use_leader in some other table is not the [cli] one.
+  assert.match(await say('[cli]\nuse_leader = false\n[other]\nuse_leader = true\n'), /gl1: .*not running in leader mode/);
+  // No file: nothing was read, so neither on nor off is claimed.
+  const unread = await say(null);
+  assert.match(unread, /gl1: .*could not be read to tell whether use_leader is on/);
+  assert.doesNotMatch(unread, /not running in leader mode/);
+});
+
+test('grok queue seats not yet on agmsgd delivery are hidden without --all, shown with it', async t => {
+  const f = fixture(t);
+  await fakeDaemon(t, f, {
+    grokQueue: [
+      { seat: JSON.stringify(['test', 'ga1']), state: 'unaddressable', reason: 'not_registered_for_agmsgd' },
+    ],
+  });
+  const plain = await runAsync(f.root);
+  assert.doesNotMatch(plain, /Grok queue test\/ga1/);
+  const withAll = await runAsync(f.root, ['--all']);
+  assert.match(withAll, /Grok queue test\/ga1: agmsgd cannot reach this seat yet \(not on agmsgd delivery, or no SessionStart has run\)/);
+});
+
+test('grok queue: a recorded pending reason (SessionStart/Stop both could not find the session) is shown unconditionally, never behind --all (Linux real-machine round)', async t => {
+  const f = fixture(t);
+  await fakeDaemon(t, f, {
+    grokQueue: [
+      { seat: JSON.stringify(['test', 'ga1']), state: 'unaddressable', reason: 'not_registered_for_agmsgd:SessionStart could not find session sess-1 in /home/x/.grok/active_sessions.json' },
+    ],
+  });
+  const plain = await runAsync(f.root);
+  assert.match(plain, /Grok queue test\/ga1: agmsgd cannot reach this seat: SessionStart could not find session sess-1 in \/home\/x\/\.grok\/active_sessions\.json/);
+});
+
+test('grok queue: a recorded pending reason alongside process_gone is shown too, not only the missing-witness case (review on #1979, finding 1)', async t => {
+  const f = fixture(t);
+  await fakeDaemon(t, f, {
+    grokQueue: [
+      { seat: JSON.stringify(['test', 'ga1']), state: 'unaddressable', reason: 'process_gone:Stop could not find session sess-2 in /home/x/.grok/active_sessions.json either' },
+    ],
+  });
+  const plain = await runAsync(f.root);
+  assert.match(plain, /Grok queue test\/ga1: agmsgd cannot reach this seat: Stop could not find session sess-2 in \/home\/x\/\.grok\/active_sessions\.json either/);
 });
 
 test('a recorded Node that is gone does not turn a running agmsgd into "not running": the seat state is still fetched', async t => {

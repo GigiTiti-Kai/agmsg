@@ -88,7 +88,7 @@ _mode_label() { case "$1" in monitor) printf 'monitor (legacy)' ;; *) printf '%s
 case "$ACTION" in
   status)
     case "$offer" in
-      agmsgd=on) echo "delivery: agmsgd (on) — notices are delivered directly" ;;
+      agmsgd=on) echo "delivery: agmsgd (on) — notices go directly to each session that has recorded a destination" ;;
       agmsgd=not-running*) echo "delivery: agmsgd (on, but not running: ${offer#*reason=}) — start it with: agmsg delivery agmsgd" ;;
       agmsgd=available) echo "delivery: agmsgd (off) — available; turn it on with: agmsg delivery agmsgd" ;;
       agmsgd=unavailable*) echo "delivery: agmsgd (unavailable) — ${offer#*reason=}" ;;
@@ -127,12 +127,25 @@ case "$ACTION" in
     # installs; session-start.sh reads the recorded choice and arms no Monitor for
     # a project on agmsgd. Say what happens to this session, without a Monitor
     # directive (monitor mode's own output is for monitor mode).
-    if [ "$TYPE" = claude-code ]; then
+    #
+    # grok-build is the one type whose own agmsgd delivery is not "the
+    # session hooks monitor already installs, minus the Monitor directive"
+    # -- its channel (grok-queue) talks to the TUI over ACP instead, which
+    # needs its OWN real hooks (.grok/hooks/agmsg.json: SessionStart +
+    # Stop, not the rule-file monitor mode writes) and its own config edit
+    # (use_leader). delivery.sh's own `agmsgd` mode in grok-build's
+    # delivery_modes= does exactly that.
+    if [ "$TYPE" = grok-build ]; then
+      bash "$SCRIPT_DIR/delivery.sh" set agmsgd "$TYPE" "$PROJECT" >/dev/null
+      echo "agmsgd delivers to this project via the leader socket; no rule file or watcher is installed for it."
+    elif [ "$TYPE" = claude-code ]; then
       bash "$SCRIPT_DIR/delivery.sh" set monitor "$TYPE" "$PROJECT" >/dev/null
       echo "agmsgd delivers to this project. This session moves to it when it restarts or runs actas; no Monitor is armed for it."
     else
       echo "This session keeps its current delivery until it restarts or runs actas; agmsgd can take over once it confirms this session's destination."
-      bash "$SCRIPT_DIR/delivery.sh" set monitor "$TYPE" "$PROJECT"
+      # Same as the two types above: the hooks are installed for the session that
+      # moves over later, but monitor mode's setup text is not printed for agmsgd.
+      bash "$SCRIPT_DIR/delivery.sh" set monitor "$TYPE" "$PROJECT" >/dev/null
     fi
     _record_choice agmsgd
     _codex_shim_sync

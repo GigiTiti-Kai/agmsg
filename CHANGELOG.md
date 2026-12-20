@@ -4,6 +4,148 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.5] - 2026-12-02
+
+### Fixed
+- sync: a store first synced with 1.7.2 or earlier and upgraded to 1.7.3 through 1.9.4 could hold the store's write lock for minutes on every sync cycle, so sends failed with `database is locked`. Preparing read state now looks up the store's held messages through their sequence index, and takes well under a second on such a store (#2148)
+- actas: an `actas` typed in a seat's own pane takes that pane over again. An older placement record for the pane, including the same seat's record from another team, is replaced and reported as `placement=replaced` instead of leaving the pane unrecorded (#2139)
+- sync: the sync engine logs `roster.incomplete` once when the set of missing members appears or changes, and one `roster.caught-up` line when it clears, instead of repeating it every cycle (#2157)
+
+[1.9.5]: https://github.com/fujibee/agmsg/compare/v1.9.4...v1.9.5
+
+## [1.9.4] - 2026-12-01
+
+### Fixed
+- remote: an encrypted (age-v1) team on an `http://` endpoint syncs again, whatever the address. Its message bodies are sealed before they leave the machine, so `connect --e2ee`, the sync engine and `set-endpoint` accept any `http://` address for it; plaintext teams keep the address rule, including the Tailscale addresses. `install --update` starts again the sync engine of an encrypted team that stopped for its `http://` address, so nothing has to be typed (#2133)
+
+### Added
+- remote: `pull --e2ee` pulls an encrypted team from an internet `http://` address. The pull stops after the team snapshot, before any message is fetched, if the server declares the team unencrypted (#2133)
+
+[1.9.4]: https://github.com/fujibee/agmsg/compare/v1.9.3...v1.9.4
+
+## [1.9.3] - 2026-11-30
+
+### Changed
+- remote: the plaintext-address rule is decided by the address alone, before any request, for `connect`, `pull`, `set-endpoint` and every sync cycle, and for every team, encrypted or not. `http://` is accepted to a local, LAN or Tailscale address (loopback, 10/8, 172.16/12, 192.168/16, link-local, `fc00::/7`, `100.64/10`, `*.ts.net`); any other `http://` address is refused with the reason. **Upgrade note:** an encrypted (age-v1) team that an earlier version connected to an internet `http://` address stops syncing; `remote status` shows `last fatal: connected team endpoint is refused`. Move it with `remote.sh set-endpoint --endpoint <url> <team>` to an `https://` address or a local or tailnet one (#2111)
+- remote: plaintext `http://` to a Tailscale address (`100.64/10`) or MagicDNS name (`*.ts.net`) is accepted (#2112)
+
+### Fixed
+- remote: on a team with many members and a large history, the sync engine no longer holds the message store long enough to make `send` fail with "the message store is busy". Each cycle's read-frontier step took members x messages (about 8 s at 64 members and 48,766 messages) and now takes a fraction of a second, with the same frontiers (#2119)
+- seats: a seat that proves it is itself puts its own registration, project hook and delivery state right (#2102)
+- agmsgd: one record decides whether a Claude Code seat can be reached, and a seat with none repairs itself (#2097)
+- where: `where <team> <member>` is refused instead of answering with this session's own placement (#2100)
+- uninstall: asks before removing anything, and changes nothing without a yes (#2057); after a full removal the emptied state directory is removed too (#2077)
+- install: a relocated install stays off the real Codex config (#2071)
+- Codex: a sandboxed seat's pane is recorded from agmsgd, and slow-launch TUIs are found (#2052)
+- the agent is told to show the locate token, and waits for a session rename to land (#2068)
+- grok: a session's leader connection is found on Linux hosts that hide socket addresses (#2107)
+- antigravity: the idle placeholder is recognized in 24-bit gray (#2104)
+- server: the build replaces dist/migrations instead of copying into it (#2094)
+- tests: a fixture never inherits the developer's terminal or agent session (#2103); remote_sync_engine.test.mjs says why it ended when it ends early (#2101); the #1941 launcher is signalled only after `sync start` has returned (#2073); the #2030/#2035 connect tests stop the sync engine before rewriting the roster journal it appends to (#2122)
+
+[1.9.3]: https://github.com/fujibee/agmsg/compare/v1.9.2...v1.9.3
+
+## [1.9.2] - 2026-11-27
+
+### Fixed
+- install: the install manifest records its file list as a JSON array on every SQLite version, so agmsgd starts again with sqlite3 3.54.1 or newer (on Windows, what `winget install SQLite.SQLite` installs today), where it crashed with `manifest.files.find is not a function` (#2017)
+
+[1.9.2]: https://github.com/fujibee/agmsg/compare/v1.9.1...v1.9.2
+
+## [1.9.1] - 2026-11-26
+
+### Fixed
+- agmsgd (Windows): when a running Claude Code session has moved to a new messaging pipe, agmsgd finds the current pipe from the session's file and delivers there, instead of retrying the old one on every poll (#2042)
+- team list (Windows): native Windows Python can open the team config paths, so `agmsg team list` no longer skips every team with "could not read config" (#2040)
+- agmsgd (Windows): a reused pid no longer reads as the running agmsgd; the pid's start time is checked against the owner's claim time, so `agmsg daemon start` starts a new one after the node was killed (#2045)
+- agmsgd: a heartbeat left by a killed executor no longer reads as running, so `agmsg daemon start` starts a new one (#2038)
+- agmsgd: `daemon start` reports running only for an owner that started after it; on Windows it says when no one is signed in (#2026)
+- agmsgd: the socket and the owner's heartbeat are checked before a restart, so a second agmsgd is not started next to a live one (#2023)
+- remote: connect reports roster, name and server-instance drift and continues; members are matched by id (#2036)
+- remote: connect adopts its own registration after the roster changed, on the journal's evidence (#2031)
+- Codex bridge: workspace roots are passed as physical paths, so a symlinked state directory no longer breaks the seat's shell (#2021)
+- antigravity: turn delivery rules carry the always-on trigger (#2019)
+- install: the install.db meta read has a busy timeout (#2020)
+- tests: the busy-timeout tests hold the sqlite3 lock through a coprocess so they run on Windows (#2041); the rotation look-ahead test pins its decrypt concurrency (#2032)
+- CI: the full suite runs on the release pull request and daily; pull requests run only what their changes reach (#2027)
+
+[1.9.1]: https://github.com/fujibee/agmsg/compare/v1.9.0...v1.9.1
+
+## [1.9.0] - 2026-11-24
+
+### Added
+- Desktop apps: Claude Code in the Claude desktop app's Code tab (Local sessions) and Codex in the Codex desktop app join a team as seats. agmsgd delivers to them even while the conversation is idle: Claude Code through the session's cross-session socket, Codex through the Codex queue with the thread and profile recorded by actas. Verified on macOS (#2016, #2025)
+
+### Changed
+- actas: in a desktop app, running actas in a new chat takes the role over and delivery moves to that chat; without it, delivery stays with the old chat. A terminal seat still refuses a role held by another live session (#2016)
+
+### Fixed
+- delivery: `agmsg delivery agmsgd` for Codex and the other types prints only the agmsgd result, not the monitor-mode setup and shim advice (#2016)
+- team: a Codex desktop app seat shows identity, CLI session and reach as n/a, the same as a Claude Code desktop seat (#2016)
+- remote: unlock reprocessing decrypts a few messages at once and reads a page's local ids in one call (#2022)
+- input-box: a labeled Claude Code top rule is paired with the full-width bottom rule (#2005)
+- scripts: grep -q input is read without a pipe, so a skipped match cannot change a result (#2011)
+- tests: AGMSG_HOME and AGMSG_INSTALL_HOME are cleared, and a test that changes the real state directory fails (#2008)
+- CI: a rerun runs only the tests the earlier attempt did not pass (#2010)
+
+[1.9.0]: https://github.com/fujibee/agmsg/compare/v1.8.2...v1.9.0
+
+## [1.8.2] - 2026-11-21
+
+### Fixed
+- grok-build: agmsgd reaches every grok opened with use_leader, not only the first one; a grok attached to an earlier grok's leader is reached through that leader's socket, and status describes leader mode correctly (#1998)
+- grok-build: a grok opened with --resume or --continue is reached as soon as it opens; a grok opened plainly is reached after its first turn, because its welcome screen does not show a received turn, and status says so until then (#1999)
+- grok-build: the pane of a grok attached to an earlier grok's leader is taken from that grok's own TUI; when it cannot be determined, no pane is recorded and status gives the reason and how to recover (reopen it and run actas, or open it with spawn) (#2002)
+- terminal-poke: an agent opened by hand (without spawn or actas) is reached when agmsgd finds exactly one pane running that agent's CLI in the project; with more than one, nothing is delivered and status lists the candidates. Status on a fresh install no longer looks like a failure before the first message (#2000)
+- delivery: a seat records one delivery mode, the one chosen with `agmsg delivery` (agmsgd when none was chosen and agmsgd is on), and status and the team listing show it for every type. On an agmsgd seat, watch.sh starts no Monitor and says why in one line, and the Antigravity and Grok skills no longer start one (#2001)
+- tests: the terminal driver ABI test accounts for the new pane-enumeration op, which takes no pane id and which tmux does not have by design (#2003)
+
+[1.8.2]: https://github.com/fujibee/agmsg/compare/v1.8.1...v1.8.2
+
+## [1.8.1] - 2026-11-17
+
+### Fixed
+- agmsgd: an agmsgd started by launchd finds herdr and tmux, so terminal-poke reaches the panes (#1988)
+- grok-build: a seat with more than one registration names the reason in status, and agmsgd is offered to grok-build and terminal-poke types (#1989)
+- grok-build: a TUI running with use_leader is reached through the leader socket of its own child (#1991)
+
+[1.8.1]: https://github.com/fujibee/agmsg/compare/v1.8.0...v1.8.1
+
+## [1.8.0] - 2026-11-17
+
+### Added
+- agmsgd: a grok-queue native delivery channel for grok-build (#1979)
+- agmsgd: a terminal-poke delivery channel for types with no native channel (#1973)
+
+### Changed
+- install: the Antigravity TUI shim is no longer placed (#1967)
+
+### Fixed
+- actas: a seat that proves its own pane replaces a stale record there; otherwise it says why the pane was not recorded (#1980)
+- Terminal: when tmux and herdr are nested, the innermost one names the pane (#1982)
+- remote.sh: the sync engine starts in its own session, so it outlives the command that started it (#1964)
+
+[1.8.0]: https://github.com/fujibee/agmsg/compare/v1.7.4...v1.8.0
+
+## [1.7.4] - 2026-11-15
+
+### Fixed
+- send: a failed write says why and exits non-zero instead of failing silently; the quarantine cleanup is bounded by time so it no longer holds off other writers (#1975)
+
+[1.7.4]: https://github.com/fujibee/agmsg/compare/v1.7.3...v1.7.4
+
+## [1.7.3] - 2026-11-14
+
+### Added
+- install.sh / uninstall.sh: AGMSG_INSTALL_HOME relocates per-agent writes off $HOME (#1951)
+
+### Fixed
+- Remove sync_quarantine rows that only repeat a stored message (#1968)
+- install.sh / uninstall.sh: name the real location when AGMSG_INSTALL_HOME is set (#1958)
+- Daemon state: do not offer an old start refusal as the reason, and name the evidence (#1972)
+
+[1.7.3]: https://github.com/fujibee/agmsg/compare/v1.7.2...v1.7.3
+
 ## [1.7.2] - 2026-11-10
 
 ### Added

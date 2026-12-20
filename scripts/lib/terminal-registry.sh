@@ -215,7 +215,7 @@ EOF
 # what makes a missing op FAIL rather than silently borrow the previously loaded
 # driver's same-named function.
 _AGMSG_TERMINAL_REQUIRED="terminal_check terminal_describe terminal_detect terminal_spawn terminal_despawn terminal_pane_state terminal_peek terminal_poke terminal_where terminal_arrange terminal_name"
-_AGMSG_TERMINAL_OPTIONAL="terminal_capability terminal_team_observe terminal_team_input_ready terminal_find_by_label terminal_label_of terminal_id_ok terminal_pane_process_observe terminal_enumerate_panes terminal_fence terminal_peek_styled terminal_input_draft terminal_expected_label terminal_instance_for_ref terminal_id_split terminal_self_env terminal_epoch"
+_AGMSG_TERMINAL_OPTIONAL="terminal_capability terminal_team_observe terminal_team_input_ready terminal_find_by_label terminal_label_of terminal_id_ok terminal_pane_process_observe terminal_enumerate_panes terminal_enumerate_agent_panes terminal_fence terminal_peek_styled terminal_input_draft terminal_expected_label terminal_instance_for_ref terminal_id_split terminal_self_env terminal_epoch"
 # A driver's observation fields carry EITHER an observed value or one of these
 # prefixes, which say why there is no value. They are listed here, once, because
 # two sides need the same list and neither owns it: the drivers emit them, and
@@ -395,6 +395,52 @@ agmsg_terminal_resolve_by_capability() {   # <capability> [exclude, space-separa
   return 1
 }
 
+# Which of two terminals this process is really inside, when it carries the
+# environment of both (#1981): a tmux session started in a herdr pane inherits
+# the pane's HERDR_* variables, and a herdr pane opened from a tmux pane may
+# inherit TMUX. The environment alone cannot say which is innermost, so ask the
+# process tree: this process is inside the tmux pane iff the pane's shell pid is
+# one of its ancestors. (herdr starts its panes from its own server, so a herdr
+# pane's processes do not descend from the tmux pane that merely launched herdr.)
+# Prints nothing when only one environment is present (the ordinary case: no
+# extra process is started), otherwise tmux | herdr | unknown.
+_agmsg_terminal_nested_innermost() {
+  [ -n "${TMUX:-}" ] && [ -n "${TMUX_PANE:-}" ] || return 0
+  [ -n "${HERDR_PANE_ID:-}" ] || return 0
+  command -v tmux >/dev/null 2>&1 || { echo unknown; return 0; }
+  local sock="${TMUX%%,*}" want hwant pid hop=0 out
+  want="$(tmux -S "$sock" display-message -p -t "$TMUX_PANE" '#{pane_pid}' 2>/dev/null)" || want=""
+  case "$want" in ''|*[!0-9]*) echo unknown; return 0 ;; esac
+  # The herdr pane's own shell: whichever of the two panes' shells is met FIRST
+  # going up is the innermost one. (A herdr server started in the foreground of a
+  # tmux pane has its panes below that tmux pane's shell too, so the tmux pane
+  # alone would claim them.) Without herdr's answer only one of the two shells is
+  # known, and choosing on that is how the outer terminal gets picked: unknown.
+  command -v herdr >/dev/null 2>&1 || { echo unknown; return 0; }
+  # herdr's own exit status first: a pipeline would report only the last stage's,
+  # and a command that failed after printing a pid is not an answer.
+  local pi="" pirc=0
+  pi="$(herdr pane process-info --pane "$HERDR_PANE_ID" 2>/dev/null)" || pirc=$?
+  [ "$pirc" -eq 0 ] || { echo unknown; return 0; }
+  hwant="$(printf '%s\n' "$pi" | sed -n 's/.*"shell_pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -n 1)" || hwant=""
+  case "$hwant" in ''|*[!0-9]*|0|1) echo unknown; return 0 ;; esac
+  # A Codex seat under the shared app-server runs its commands as children of the
+  # daemon, not of its TUI; the TUI is what sits in the pane, so the walk starts
+  # from the TUI process codex-own-pane.sh proved (AGMSG_COP_TUI_PID), not from $$.
+  pid="${AGMSG_COP_TUI_PID:-$$}"
+  case "$pid" in ''|*[!0-9]*) echo unknown; return 0 ;; esac
+  while [ "$hop" -lt 32 ]; do
+    [ "$pid" = "$want" ] && { echo tmux; return 0; }
+    [ "$pid" = "$hwant" ] && { echo herdr; return 0; }
+    out="$(ps -o ppid= -p "$pid" 2>/dev/null)" || out=""
+    out="${out//[[:space:]]/}"
+    case "$out" in ''|*[!0-9]*) echo unknown; return 0 ;; esac
+    [ "$out" -gt 1 ] || { echo herdr; return 0; }
+    pid="$out"; hop=$((hop + 1))
+  done
+  echo unknown
+}
+
 # resolve-for-NAME (terminal_name / SessionStart): prints "<terminal>\t<self-id>"
 # and exit 0. ORDER (2026-09-01, from the nested-herdr measurement): prefer a
 # candidate that PRODUCED A PANE ID over one that only claimed PRESENCE; the
@@ -421,7 +467,7 @@ _agmsg_terminal_resolve_name_raw() {
   local sid="${1:-}" override="${2:-${AGMSG_TERMINAL_DRIVER:-}}" name id rc errf reason
   local reasons="" saw_present_unnamed=0 plain_present=0 plain_name=""
   errf="$(mktemp "${TMPDIR:-/tmp}/agmsg-detect.XXXXXX")" || errf=/dev/null
-  local names
+  local names nest=""
   names="$(agmsg_terminal_candidates)"
   if [ -n "$override" ]; then
     agmsg_terminal_dir "$override" >/dev/null 2>&1 || {
@@ -429,6 +475,16 @@ _agmsg_terminal_resolve_name_raw() {
       [ "$errf" = /dev/null ] || rm -f "$errf"; return 1
     }
     names="$override"
+  else
+    # tmux inside herdr (or the reverse): the innermost terminal names the pane.
+    nest="$(_agmsg_terminal_nested_innermost)" || nest=""
+    case "$nest" in
+      tmux)  names="tmux" ;;
+      herdr) names=" $names "; names="${names// tmux / }"; names="${names# }"; names="${names% }" ;;
+      unknown)
+        echo "agmsg: did not name or record this pane: this process carries both a tmux and a herdr environment and which one it is inside could not be determined (nested terminals)." >&2
+        [ "$errf" = /dev/null ] || rm -f "$errf"; return 1 ;;
+    esac
   fi
   for name in $names; do
     # `|| rc=$?` (not `; rc=$?`): a bare command-substitution assignment fires the
@@ -643,8 +699,14 @@ agmsg_terminal_epoch() {   # <terminal>
 # This is the fast half of self-naming on action: a matching mark avoids a
 # terminal round trip. Drivers without this optional hook are skipped.
 _agmsg_terminal_self_env_raw() {
-  local name out rc id epoch
+  local name out rc id epoch nest
+  nest="$(_agmsg_terminal_nested_innermost)" || nest=""
   for name in $(agmsg_terminal_self_env_candidates); do
+    # Nested tmux/herdr (#1981): only the innermost terminal answers.
+    case "$nest:$name" in
+      tmux:herdr|herdr:tmux) continue ;;
+      unknown:tmux|unknown:herdr) printf 'unknown:%s:nested_terminals_innermost_unknown\n' "$name"; return 0 ;;
+    esac
     rc=0; out="$(_agmsg_terminal_self_env_one "$name")" || rc=$?
     [ "$rc" -eq 125 ] && continue
     if [ "$rc" -ne 0 ] || [[ "$out" == *[$'\r\n']* ]]; then
@@ -924,6 +986,25 @@ _agmsg_placement_split() {   # <ref>
   return 0
 }
 
+# <record path> <run dir> <agent>: is this record THIS agent's own, under
+# any team that exists on disk? Decided EXACTLY: the file equals the agent's
+# record path for that team, built by the same agmsg_spawn_path every writer
+# uses -- never by cutting the file name at a separator, because "__" is legal
+# inside a name and cutting there made a peer called "foo__bar" look like "bar".
+# No suffix pre-filter either: a team whose members are keyed by id names the
+# record "<team id>__<member id>", which carries no agent name at all, and a
+# name-suffix test passed this seat's own record under such a team off as a
+# rival's (measured: a seat in two teams, one id-keyed, refused its own pane).
+_agmsg_placement_is_this_seat() {
+  local f="$1" dir="$2" agent="$3" t
+  for t in "$(dirname "$dir")"/teams/*/; do
+    [ -d "$t" ] || continue
+    t="${t%/}"; t="${t##*/}"
+    [ "$f" = "$(agmsg_spawn_path "$t" "$agent" 2>/dev/null)" ] && return 0
+  done
+  return 1
+}
+
 # <ref> <team> <agent> [all]
 #   Prints the claimant as its record file spells it ("<team>__<agent>", encoded)
 #   when ANOTHER seat's record claims this pane; prints nothing when the pane is
@@ -934,33 +1015,16 @@ _agmsg_placement_split() {   # <ref>
 #   skips a record whose ref cannot be read: "it cannot be ruled out as this
 #   pane" is a reason to refuse, and not a reason to take anything away.
 _agmsg_placement_claimed_by() {
-  local ref="$1" team="$2" agent="$3" mode="${4:-first}" dir f first mine enc_agent t is_mine
+  local ref="$1" team="$2" agent="$3" mode="${4:-first}" dir f first mine
   local want_term want_id want_sock out=""
   _agmsg_placement_split "$ref" || return 1          # undecidable, not "unclaimed"
   want_term="$_AGMSG_PS_TERM"; want_id="$_AGMSG_PS_ID"; want_sock="$_AGMSG_PS_SOCK"
   mine="$(agmsg_spawn_path "$team" "$agent")" || return 1
   dir="$(dirname "$mine")"
   [ -d "$dir" ] || return 0
-  enc_agent="$(_actas_lock_encode "$agent")"
   for f in "$dir"/spawn.*; do
     [ -f "$f" ] || continue
     [ "$f" = "$mine" ] && continue
-    # This seat under another team is not a rival. "This seat" is decided
-    # EXACTLY: the file equals this agent's record path for a team that exists
-    # on disk, spelled by the same encoder -- never by cutting the file name at
-    # a separator, because "__" is legal inside a name and cutting there made a
-    # peer called "foo__bar" look like "bar". The suffix test is only a cheap
-    # pre-filter before the exact comparison.
-    is_mine=0
-    case "$f" in
-      *"__$enc_agent")
-        for t in "$(dirname "$dir")"/teams/*/; do
-          [ -d "$t" ] || continue
-          t="${t%/}"; t="${t##*/}"
-          [ "$f" = "$(agmsg_spawn_path "$t" "$agent")" ] && { is_mine=1; break; }
-        done ;;
-    esac
-    [ "$is_mine" -eq 1 ] && continue
     IFS="$(printf '\t')" read -r first _ < "$f" 2>/dev/null || first=""
     # A record whose ref cannot be read as a pane -- empty, unreadable, or an
     # unknown spelling -- cannot be ruled out as THIS pane, so it claims. Naming
@@ -968,6 +1032,7 @@ _agmsg_placement_claimed_by() {
     # exists to close.
     if [ -z "$first" ] || ! _agmsg_placement_split "$first"; then
       if [ "$mode" = all ]; then continue; fi
+      _agmsg_placement_is_this_seat "$f" "$dir" "$agent" && continue
       printf '%s' "${f##*/spawn.}"
       return 0
     fi
@@ -983,6 +1048,9 @@ _agmsg_placement_claimed_by() {
        && [ "$_AGMSG_PS_SOCK" != "$want_sock" ]; then
       continue                                # different servers, different panes
     fi
+    # This seat under another team is not a rival. Asked only of a record that
+    # points at this pane, so a pane nobody else holds costs nothing extra.
+    _agmsg_placement_is_this_seat "$f" "$dir" "$agent" && continue
     if [ "$mode" = all ]; then
       out="${out}${f##*/spawn.}"$'\n'
       continue
@@ -1326,23 +1394,35 @@ EOF
 # other process (Claude Code, a Codex outside the daemon, no terminal) takes the
 # original path unchanged.
 _agmsg_codex_own_pane() {
+  local d="${SKILL_DIR:-}" own
   if ! declare -F agmsg_codex_own_pane >/dev/null 2>&1; then
-    local d="${SKILL_DIR:-}"
     [ -r "$d/scripts/lib/codex-own-pane.sh" ] || d="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
     # shellcheck disable=SC1091
     . "$d/scripts/lib/codex-own-pane.sh" 2>/dev/null || return 0
   fi
-  agmsg_codex_own_pane
+  own="$(agmsg_codex_own_pane)"
+  if [ -n "$own" ]; then printf '%s\n' "$own"; return 0; fi
+  # The same question for a grok session under its shared leader: the environment
+  # is the leader starter's (grok-own-pane.sh). Answered only when a grok session
+  # id is present, so every other process pays nothing.
+  [ -n "${GROK_SESSION_ID:-}" ] || return 0
+  if ! declare -F agmsg_grok_own_pane >/dev/null 2>&1; then
+    d="${SKILL_DIR:-}"
+    [ -r "$d/scripts/lib/grok-own-pane.sh" ] || d="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+    # shellcheck disable=SC1091
+    . "$d/scripts/lib/grok-own-pane.sh" 2>/dev/null || return 0
+  fi
+  agmsg_grok_own_pane
 }
 
 # Run "$@" with the terminal variables replaced by the KEY=VALUE lines in $1.
 _agmsg_with_terminal_env() {   # <own-pane output> <command...>
   local own="$1" line; shift
   (
-    unset HERDR_ENV HERDR_SOCKET_PATH HERDR_PANE_ID TMUX TMUX_PANE
+    unset HERDR_ENV HERDR_SOCKET_PATH HERDR_PANE_ID TMUX TMUX_PANE AGMSG_COP_TUI_PID
     while IFS= read -r line; do
       case "$line" in
-        HERDR_ENV=*|HERDR_SOCKET_PATH=*|HERDR_PANE_ID=*|TMUX=*|TMUX_PANE=*) export "${line%%=*}=${line#*=}" ;;
+        HERDR_ENV=*|HERDR_SOCKET_PATH=*|HERDR_PANE_ID=*|TMUX=*|TMUX_PANE=*|AGMSG_COP_TUI_PID=*) export "${line%%=*}=${line#*=}" ;;
       esac
     done <<ENVLINES
 ${own#env}
@@ -1351,13 +1431,33 @@ ENVLINES
   )
 }
 
+# The nested decision as the resolver will see it: a Codex seat under the shared
+# app-server carries the daemon's environment, which is replaced by its proved
+# TUI's (codex-own-pane.sh) before anything is resolved, so the decision is made
+# on that same environment and TUI pid. An own pane that could not be proven is
+# reported by the resolver itself; no decision is made here for it.
+_agmsg_terminal_nested_innermost_effective() {
+  local own
+  own="$(_agmsg_codex_own_pane)" || own=""
+  case "$own" in
+    '')       _agmsg_terminal_nested_innermost ;;
+    unknown*) return 0 ;;
+    *)        _agmsg_with_terminal_env "$own" _agmsg_terminal_nested_innermost ;;
+  esac
+}
+
 agmsg_terminal_resolve_name() {
   local own
   own="$(_agmsg_codex_own_pane)" || own=""
   case "$own" in
     '') _agmsg_terminal_resolve_name_raw "$@" ;;
     unknown*)
-      echo "agmsg: this Codex seat runs under the shared app-server daemon, whose environment names another seat's pane, and its own pane could not be proven (${own#unknown$'\t'}) — nothing was written for it" >&2
+      case "${own#unknown$'\t'}" in
+        grok_*|cannot_tell_whether_under_grok_leader)
+          echo "agmsg: this grok session runs under a leader shared with another grok, whose environment names that grok's pane, and its own pane could not be proven (${own#unknown$'\t'}) — nothing was written for it. To recover: reopen grok and run actas again, or open it with spawn.sh (spawn records the pane directly)" >&2 ;;
+        *)
+          echo "agmsg: this Codex seat runs under the shared app-server daemon, whose environment names another seat's pane, and its own pane could not be proven (${own#unknown$'\t'}) — nothing was written for it" >&2 ;;
+      esac
       return 1 ;;
     *) _agmsg_with_terminal_env "$own" _agmsg_terminal_resolve_name_raw "$@" ;;
   esac
@@ -1368,14 +1468,28 @@ agmsg_terminal_self_env() {
   own="$(_agmsg_codex_own_pane)" || own=""
   case "$own" in
     '') _agmsg_terminal_self_env_raw "$@" ;;
-    unknown*) printf 'unknown:codex:shared_daemon_pane_unproven:%s\n' "${own#unknown$'\t'}" ;;
+    unknown*)
+      case "${own#unknown$'\t'}" in
+        grok_*|cannot_tell_whether_under_grok_leader) printf 'unknown:grok:shared_leader_pane_unproven:%s\n' "${own#unknown$'\t'}" ;;
+        *) printf 'unknown:codex:shared_daemon_pane_unproven:%s\n' "${own#unknown$'\t'}" ;;
+      esac ;;
     *) _agmsg_with_terminal_env "$own" _agmsg_terminal_self_env_raw "$@" ;;
   esac
 }
 
+# The one write of a placement record by the naming path below. A caller that
+# writes on a seat's behalf from outside (scripts/internal/codex-pane-fill.sh,
+# #2050) redefines it after sourcing this file, so that the write is a
+# compare-and-set against the seat's role-session under that record's lock.
+_agmsg_placement_write_record() {   # <record path> <row>
+  agmsg_write_atomic "$1" "$2"
+}
+
 agmsg_terminal_name_self() {
   local sid="${1:-}" team="${2:-}" agent="${3:-}" project="${4:-}" type="${5:-}"
-  local write_record="${6:-}" retire="${7:-}" instance="${8:-}"
+  local write_record="${6:-}" retire="${7:-}" instance="${8:-}" replace="${9:-}"
+  AGMSG_PLACEMENT_REPLACED=""
+  local _rp_spawn="" _rp_mtime="" _rp_prev=""
   [ -n "$team" ] && [ -n "$agent" ] || {
     echo "agmsg: terminal_name_self needs <team> and <agent>" >&2; return 1
   }
@@ -1421,7 +1535,16 @@ agmsg_terminal_name_self() {
   # named this seat, and more than one means the label is not identifying here.
   # A Codex seat under the shared daemon skips it too: the labels written there
   # were derived from the daemon starter's pane and are not evidence (#1736).
-  if [ -z "$_excl" ] && [ -z "$(_agmsg_codex_own_pane 2>/dev/null)" ]; then
+  # Nested tmux/herdr (#1981): the label of a pane is one more thing an inherited
+  # environment can point at, so it does not get to answer ahead of the
+  # innermost-terminal decision; the resolver below applies that decision.
+  # A caller replacing another seat's record (replace_claim) proved ITS OWN pane
+  # from its terminal environment; a pane found by label is a different claim
+  # and could name another pane than the one that was proved, so the label is
+  # not consulted for it either.
+  local _nest=""
+  _nest="$(_agmsg_terminal_nested_innermost_effective 2>/dev/null)" || _nest=""
+  if [ -z "$_excl" ] && [ -z "$_nest" ] && [ "$replace" != replace_claim ] && [ -z "$(_agmsg_codex_own_pane 2>/dev/null)" ]; then
     resolved="$(_agmsg_terminal_resolve_by_label "$team" "$agent" 2>/dev/null)" || resolved=""
   fi
   if [ -n "$resolved" ]; then
@@ -1437,6 +1560,14 @@ agmsg_terminal_name_self() {
     # pane up BY agent session id) is SKIPPED, quietly, because nothing was asked
     # of it. The resolver's reason is dropped on purpose: it would report a
     # missing input as a failure, on every join, forever.
+    #
+    # The one reason that is NOT "nothing was asked of it": the process carries
+    # both a tmux and a herdr environment and which one it is inside could not
+    # be decided (#1981). That is said, so the caller's output can carry it.
+    if [ "$_nest" = unknown ]; then
+      echo "agmsg: did not name or record this pane: this process carries both a tmux and a herdr environment and which one it is inside could not be determined (nested terminals)." >&2
+      return 0
+    fi
     resolved="$(agmsg_terminal_resolve_name "" 2>/dev/null)" || rc=$?
     [ "$rc" -eq 0 ] || return 0            # skipped
   fi
@@ -1506,6 +1637,73 @@ agmsg_terminal_name_self() {
     if [ "$_claim_rc" -ne 0 ]; then
       echo "agmsg: did not name or record this pane: this seat's own reference ('$_claim_ref') cannot be read as a pane, so whether another seat holds it cannot be decided. (#1114 placement guard, kept alongside #1112's label-first resolution.)" >&2
       return 0
+    fi
+    # replace_claim_session: the caller has no proof of its own but its session id;
+    # the pane is replaceable only when the terminal says that session is live in
+    # exactly this pane (herdr: agent_session == this sid). Anything else keeps
+    # the refusal below.
+    if [ -n "$_claimed_by" ] && [ "$replace" = replace_claim_session ]; then
+      local _rs_want="" _rs_live="" _rs_tab
+      _rs_tab="$(printf '\t')"
+      _rs_want="$(_agmsg_placement_bare_pane_id "$_claim_ref" 2>/dev/null)" || _rs_want=""
+      if [ -n "$sid" ] && [ -n "$_rs_want" ] && declare -F terminal_session_live >/dev/null 2>&1; then
+        _rs_live="$(terminal_session_live "$sid" 2>/dev/null)" || _rs_live=""
+        case "$_rs_live" in "live${_rs_tab}"*) [ "${_rs_live#"live${_rs_tab}"}" = "$_rs_want" ] && replace=replace_claim ;; esac
+      fi
+    fi
+    # Nested terminals (tmux started inside a herdr pane): the seat inherits the
+    # OUTER herdr environment, so "this pane" can resolve to the outer pane, which
+    # belongs to whoever sits in it. A tmux environment next to a non-tmux pane is
+    # not a proof of anything, so nothing is replaced there (the refusal below
+    # says why).
+    # The decision of the resolver (#1981) is what separates the two nestings: a
+    # process the ancestry shows to be in a herdr pane that merely inherited TMUX
+    # (herdr inside tmux) really is in the herdr pane it resolved to, so it is not
+    # refused here; everything else that carries a tmux environment next to a
+    # non-tmux pane still is.
+    if [ -n "$_claimed_by" ] && [ "$replace" = replace_claim ] && [ "$terminal" != tmux ] \
+       && [ "$_nest" != herdr ] \
+       && { [ -n "${TMUX:-}" ] || [ -n "${TMUX_PANE:-}" ]; }; then
+      # Return here rather than falling through: the takeovers below (dead
+      # claimant, vanished team) would otherwise still drop the outer pane's
+      # record and write this seat's under it.
+      echo "agmsg: did not name or record this pane: this seat runs inside tmux but resolved the enclosing $terminal pane ($_claim_ref), and that pane may belong to another seat (nested terminals)." >&2
+      return 0
+    fi
+    if [ -n "$_claimed_by" ] && [ "$replace" = replace_claim ] && [ "$write_record" = record ]; then
+      # REPLACE (caller proved this pane is its own): a seat that typed `actas`
+      # from INSIDE this pane, and whose caller established the pane from its
+      # own terminal environment, may take over the record of another seat that
+      # still claims it. The caller, not this function, holds the proof -- only
+      # a caller that has one passes the flag; #1114's refusal stays for every
+      # path that takes a pane from outside (spawn and friends). Nothing is
+      # deleted here: the old record goes only AFTER this seat's own record has
+      # been written (below), so a naming or write failure leaves it as it was.
+      if ! declare -F compat_file_mtime >/dev/null 2>&1 \
+         && [ -n "${SKILL_DIR:-}" ] && [ -r "$SKILL_DIR/scripts/lib/compat.sh" ]; then
+        # shellcheck disable=SC1091
+        . "$SKILL_DIR/scripts/lib/compat.sh" 2>/dev/null || true
+      fi
+      # EVERY record that points at this pane goes, not only the first one the
+      # scan met: one left behind would refuse this seat again on its next
+      # naming. Each is listed with its mtime now, before anything changes.
+      _rp_spawn="$(agmsg_spawn_path "$team" "$agent" 2>/dev/null)" || _rp_spawn=""
+      if [ -n "$_rp_spawn" ]; then
+        local _rp_dir _rp_s _rp_all=""
+        _rp_dir="$(dirname "$_rp_spawn")"
+        _rp_all="$(_agmsg_placement_claimed_by "$_claim_ref" "$team" "$agent" all 2>/dev/null)" || _rp_all=""
+        while IFS= read -r _rp_s; do
+          [ -n "$_rp_s" ] || continue
+          case $'\n'"$_rp_prev" in *$'\n'"$_rp_s"$'\t'*) continue ;; esac
+          _rp_mtime="$(compat_file_mtime "$_rp_dir/spawn.$_rp_s" 2>/dev/null)" || _rp_mtime=""
+          _rp_prev="${_rp_prev}${_rp_s}"$'\t'"${_rp_mtime}"$'\n'
+        done <<RPEOF
+$_claimed_by
+$_rp_all
+RPEOF
+        _rp_spawn="$_rp_dir"
+        _claimed_by=""
+      fi
     fi
     if [ -n "$_claimed_by" ]; then
       # DEAD-CLAIMANT TAKEOVER (#1485): the claim above is otherwise
@@ -1717,9 +1915,32 @@ agmsg_terminal_name_self() {
   mkdir -p "$(dirname "$rec")" 2>/dev/null || true
   # Atomic (temp + rename): a failed write must not truncate a correct existing
   # record. agmsg_write_atomic adds the trailing newline, so pass the row without.
-  agmsg_write_atomic "$rec" "$(printf '%s\t%s\t%s' "$ref" "$project" "$type")" 2>/dev/null || {
+  _agmsg_placement_write_record "$rec" "$(printf '%s\t%s\t%s' "$ref" "$project" "$type")" 2>/dev/null || {
     echo "agmsg: named the pane but could not write its record ($rec)" >&2; return 1
   }
+  # This seat's record is in place: now the record it replaced can go. The
+  # claimant's role stays registered; only the naming mark it can no longer back
+  # up is dropped (see the dead-claimant takeover above).
+  # _rp_prev holds one "<suffix>\t<mtime>" line per replaced record and
+  # _rp_spawn their run directory; AGMSG_PLACEMENT_REPLACED carries the lines.
+  if [ -n "$_rp_prev" ] && [ -n "$_rp_spawn" ]; then
+    if ! declare -F agmsg_role_session_clear_named_at >/dev/null 2>&1 \
+       && [ -n "${SKILL_DIR:-}" ] && [ -r "$SKILL_DIR/scripts/lib/role-session.sh" ]; then
+      # shellcheck disable=SC1090,SC1091
+      . "$SKILL_DIR/scripts/lib/role-session.sh" 2>/dev/null || true
+    fi
+    local _rp_line _rp_s
+    while IFS= read -r _rp_line; do
+      [ -n "$_rp_line" ] || continue
+      _rp_s="${_rp_line%%$'\t'*}"
+      declare -F agmsg_role_session_clear_named_at >/dev/null 2>&1 \
+        && agmsg_role_session_clear_named_at "$_rp_spawn/role-session.$_rp_s" 2>/dev/null
+      rm -f "$_rp_spawn/spawn.$_rp_s"
+    done <<RPEOF
+$_rp_prev
+RPEOF
+    AGMSG_PLACEMENT_REPLACED="${_rp_prev%$'\n'}"
+  fi
   return 0
 }
 

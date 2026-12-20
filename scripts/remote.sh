@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Usage:
 #   remote.sh connect --endpoint <url> [--e2ee] <team>
-#   remote.sh pull --endpoint <url> [--team-id <uuid>] <team>
+#   remote.sh pull --endpoint <url> [--e2ee] [--team-id <uuid>] <team>
 #   remote.sh unlock <team> --bundle <file> --confirm-digest <sha256>
 #   remote.sh unlock <team> --snapshot <file> (--identity <file>|--identity-stdin)
 #     [--confirm-digest <sha256>]
@@ -156,10 +156,18 @@ _remote_ensure_team() {
 # credential (there is no Authorization header), so what crosses in the clear
 # is the message bodies of a team synced with cipher `none`. Under --e2ee the
 # contents are sealed before they leave the machine.
+# _remote_validate_endpoint <endpoint> [sealed]: with "sealed" (an age-v1
+# team: --e2ee, or a binding connected with age-v1) any http:// address is
+# accepted; malformed endpoints are refused either way. Decided before any
+# request, from what this machine already knows.
 _remote_validate_endpoint() {
   local node
   node="$(agmsg_resolve_node)"
-  "$node" "$SCRIPT_DIR/internal/validate-endpoint.mjs" "$1"
+  if [ "${2:-}" = sealed ]; then
+    "$node" "$SCRIPT_DIR/internal/validate-endpoint.mjs" --sealed "$1"
+  else
+    "$node" "$SCRIPT_DIR/internal/validate-endpoint.mjs" "$1"
+  fi
 }
 
 # An endpoint, safe to print. Keeps the scheme, host and port; DROPS everything
@@ -846,8 +854,11 @@ _remote_write_binding() {
 # would be removing. The reason /v1/connect refuses to WRITE to a team that
 # already exists is the same reason it must not offer to delete one.
 #
-# Returns 0 when the binding was written, 1 when the registration is not ours
-# or the server could not be read.
+# Returns 0 when the binding was written; 1 when the server could not be read,
+# its cipher profile is not the one asked for, or (with <on_instance_change>
+# "refuse", the default) it answers as a different server instance. With
+# "report" a different instance is said and the binding moves to it. A
+# different team name or member list is reported and never refuses (#2035).
 # <expected_server_instance> is the server_instance_id the caller already has
 # recorded, or empty when it has none. When given it must match EXACTLY: the
 # endpoint is an address, not an identity, and the same address can come back
@@ -856,9 +867,106 @@ _remote_write_binding() {
 # instance id written over ours, silently re-anchoring the binding. Empty is
 # for the path that has nothing to compare -- a POST whose response was lost
 # leaves no recorded id, and there the first fetch IS the anchor.
+# True when this team's roster journal shows the registration at
+# <server_instance>/<team_id> is this team's own: at least one roster sync
+# recorded against exactly that pair, and every member_id in <members_file>
+# (the server's /v1/members answer) joined this team at some point. A missing,
+# unreadable or empty journal is false.
+_remote_registration_in_journal() {
+  local team_dir="$1" server_instance="$2" team_id="$3" members_file="$4" \
+    journal journal_sql members_sql verdict
+  journal="$team_dir/roster.jsonl"
+  [ -s "$journal" ] && [ -n "$server_instance" ] || return 1
+  journal_sql="$(agmsg_sql_readfile_path "$journal")"
+  members_sql="$(agmsg_sql_readfile_path "$members_file")"
+  verdict="$(agmsg_sqlite_mem "
+    WITH j(doc) AS (
+      SELECT '[' || replace(rtrim(CAST(readfile('$journal_sql') AS TEXT), char(10)), char(10), ',') || ']'
+    ), events AS (
+      SELECT value AS e FROM j, json_each(j.doc)
+    ), remote AS (
+      SELECT json_extract(value, '\$.member_id') AS mid
+        FROM json_each(json_extract(CAST(readfile('$members_sql') AS TEXT), '\$.members'))
+    )
+    SELECT
+      (SELECT count(*) FROM events
+        WHERE json_extract(e, '\$.type') = 'roster_synced'
+          AND json_extract(e, '\$.server_instance_id') = '$(_agmsg_sqlesc "$server_instance")'
+          AND json_extract(e, '\$.remote_team_id') = '$(_agmsg_sqlesc "$team_id")') > 0
+      AND (SELECT count(*) FROM remote) > 0
+      AND NOT EXISTS (
+        SELECT 1 FROM remote r
+         WHERE r.mid IS NULL OR NOT EXISTS (
+           SELECT 1 FROM events
+            WHERE json_extract(e, '\$.type') = 'member_joined'
+              AND json_extract(e, '\$.member_id') = r.mid));" 2>/dev/null)" || return 1
+  [ "${verdict%$'\r'}" = 1 ]
+}
+
+# _remote_roster_drift_report <team> <team_dir> <cfg> <members_file> <cipher>
+# Prints how this team's members differ from the server's member list, by
+# member id: members here that the server does not list (joined after the
+# registration), server members this team's roster journal records as having
+# left, and server members with no record here at all. Names are not compared:
+# a rename keeps the id. An unreadable journal is named and the comparison is
+# still printed; if even that cannot be made, one line says so. Never fails.
+_remote_roster_drift_report() {
+  local team="$1" team_dir="$2" cfg="$3" members_file="$4" cipher="$5" \
+    journal journal_doc="'[]'" journal_ok=1 cfg_sql members_sql counts \
+    local_only left unknown shared
+  journal="$team_dir/roster.jsonl"
+  cfg_sql="$(agmsg_sql_readfile_path "$cfg")"
+  members_sql="$(agmsg_sql_readfile_path "$members_file")"
+  # The journal only sorts server-only members into "left" and "no record";
+  # the comparison itself stands on the config and the server's list. An
+  # unreadable journal is said, and the comparison is still printed.
+  if [ -e "$journal" ]; then
+    journal_doc="(SELECT '[' || replace(rtrim(CAST(readfile('$(agmsg_sql_readfile_path "$journal")') AS TEXT), char(10)), char(10), ',') || ']')"
+    [ -r "$journal" ] && [ "$(agmsg_sqlite_mem "SELECT json_valid($journal_doc);" 2>/dev/null)" = 1 ] || {
+      journal_ok=0
+      journal_doc="'[]'"
+    }
+  fi
+  counts="$(agmsg_sqlite_mem "
+    WITH events AS (
+      SELECT value AS e FROM json_each($journal_doc)
+    ), here AS (
+      SELECT json_extract(value, '\$.member_id') AS mid
+        FROM json_each(json_extract(CAST(readfile('$cfg_sql') AS TEXT), '\$.agents'))
+    ), there AS (
+      SELECT json_extract(value, '\$.member_id') AS mid
+        FROM json_each(json_extract(CAST(readfile('$members_sql') AS TEXT), '\$.members'))
+    ), left_ids AS (
+      SELECT DISTINCT json_extract(e, '\$.member_id') AS mid FROM events
+       WHERE json_extract(e, '\$.type') = 'member_left'
+    )
+    SELECT
+      (SELECT count(*) FROM here h WHERE NOT EXISTS (SELECT 1 FROM there t WHERE t.mid IS h.mid)),
+      (SELECT count(*) FROM there t WHERE NOT EXISTS (SELECT 1 FROM here h WHERE h.mid IS t.mid)
+         AND EXISTS (SELECT 1 FROM left_ids l WHERE l.mid IS t.mid)),
+      (SELECT count(*) FROM there t WHERE NOT EXISTS (SELECT 1 FROM here h WHERE h.mid IS t.mid)
+         AND NOT EXISTS (SELECT 1 FROM left_ids l WHERE l.mid IS t.mid)),
+      (SELECT count(*) FROM there t WHERE EXISTS (SELECT 1 FROM here h WHERE h.mid IS t.mid));" 2>/dev/null)" || counts=""
+  IFS='|' read -r local_only left unknown shared <<<"${counts%$'\r'}"
+  case "$local_only$left$unknown$shared" in
+    ''|*[!0-9]*)
+      echo "agmsg: team '$team': the server's member list differs from this team's roster, and the two could not be compared in detail. Connecting anyway: the sync engine pushes this team's roster changes and pulls the server's."
+      return 0 ;;
+  esac
+  if [ "$journal_ok" -eq 1 ]; then
+    echo "agmsg: team '$team': the server's member list differs from this team's roster ($shared in both; $local_only only here, joined after the registration; $left on the server that left this team; $unknown on the server with no record here). Connecting anyway: the sync engine pushes this team's roster changes and pulls the server's. The member ids decide who is who; a rename keeps its id."
+  else
+    echo "agmsg: team '$team': the server's member list differs from this team's roster ($shared in both; $local_only only here, joined after the registration; $unknown on the server and not here). This team's roster journal ($journal) could not be read, so members that left cannot be told apart from ones with no record. Connecting anyway: the sync engine pushes this team's roster changes and pulls the server's. The member ids decide who is who; a rename keeps its id."
+  fi
+  if [ "$shared" -eq 0 ] && [ "$cipher" = none ]; then
+    echo "agmsg: no member of team '$team' is on the server's list for this team id. If this is a different team that happens to have the same id, stop syncing with: remote.sh disconnect $(agmsg_shq "$team")"
+  fi
+}
+
 _remote_adopt_registration() {
   local team="$1" cfg="$2" endpoint="$3" team_id="$4" binding_cipher="$5" \
-    expected_server_instance="${6:-}" expected_binding_revision="${7:-}"
+    expected_server_instance="${6:-}" expected_binding_revision="${7:-}" \
+    on_instance_change="${8:-refuse}"
   local caps_file members_file http_code remote_team_name local_team_name \
     local_ids remote_ids cfg_escaped members_escaped \
     fetched_server_instance declared_cipher
@@ -879,9 +987,32 @@ _remote_adopt_registration() {
   fetched_server_instance="$(_remote_read_config_field "$caps_file" '$.server_instance_id')"
   if [ -n "$expected_server_instance" ] \
     && [ "$expected_server_instance" != "$fetched_server_instance" ]; then
-    echo "agmsg: '$(_remote_endpoint_display "$endpoint")' is now server instance $fetched_server_instance, but team '$team' is bound to $expected_server_instance. Refusing to re-anchor the binding to a different server. If the server really was replaced, disconnect and connect again deliberately." >&2
-    rm -f "$caps_file" "$members_file"; trap - EXIT INT TERM
-    return 1
+    # The instance id is whatever the server says it is, so it cannot tell a
+    # hostile server from ours; the address and its credential do that. What
+    # it does catch is a server that was rebuilt behind the same address, and
+    # re-attaching to one loses nothing: roster cursors and reservations are
+    # kept per (server instance, team id), so the new instance starts from
+    # zero, and the engine uploads this team's roster changes and messages to
+    # it. connect says so and continues (#2035). set-endpoint keeps the
+    # refusal: it moves a live binding's address and promises the identity
+    # stays the same.
+    #
+    # An encrypted team is not re-attached: its age-v1 key history is
+    # anchored to the instance it was set up against, and the setup on the
+    # new instance fails ("age epoch snapshot is invalid") after the binding
+    # would already have moved, leaving no engine. Measured the same through
+    # disconnect + connect (#2037). Refused before anything is written.
+    if [ "$on_instance_change" = report ] && [ "$binding_cipher" = age-v1 ]; then
+      echo "agmsg: '$(_remote_endpoint_display "$endpoint")' now answers as server instance $fetched_server_instance, but team '$team' was bound to $expected_server_instance. The server was probably rebuilt. This encrypted team cannot be re-attached to a new server instance yet: its key history is tied to the old one, and setting it up again there fails. Nothing was changed; the binding still names $expected_server_instance. There is no command for this yet (https://github.com/fujibee/agmsg/issues/2037). Check the address points at the server this team was set up on; if it does, run remote.sh connect --endpoint <the same endpoint> --e2ee $(agmsg_shq "$team") again once it answers as $expected_server_instance." >&2
+      rm -f "$caps_file" "$members_file"; trap - EXIT INT TERM
+      return 1
+    elif [ "$on_instance_change" = report ]; then
+      echo "agmsg: '$(_remote_endpoint_display "$endpoint")' now answers as server instance $fetched_server_instance, but team '$team' was bound to $expected_server_instance. The server was probably rebuilt. Re-attaching to it; this team's roster and message history will be uploaded to it again." >&2
+    else
+      echo "agmsg: '$(_remote_endpoint_display "$endpoint")' is now server instance $fetched_server_instance, but team '$team' is bound to $expected_server_instance. Refusing to re-anchor the binding to a different server. If the server really was replaced, re-attach to it with: remote.sh disconnect $(agmsg_shq "$team"), then remote.sh connect --endpoint <the new endpoint> $(agmsg_shq "$team")" >&2
+      rm -f "$caps_file" "$members_file"; trap - EXIT INT TERM
+      return 1
+    fi
   fi
 
   # Confirm the registration is OURS before adopting it. team_id is minted
@@ -891,10 +1022,11 @@ _remote_adopt_registration() {
   # every member_id was minted on this machine too.
   remote_team_name="$(_remote_read_config_field "$caps_file" '$.team_name')"
   local_team_name="$(_remote_read_config_field "$cfg" '$.name')"
+  # The team id decides whose registration this is; it was minted on the
+  # machine that created the team. A different name is reported, not refused
+  # (#2035).
   if [ "$remote_team_name" != "$local_team_name" ]; then
-    echo "agmsg: '$(_remote_endpoint_display "$endpoint")' already has team_id $team_id, but registered under the name '$remote_team_name' while this team is '$local_team_name'. Refusing to adopt a registration that is not this team's." >&2
-    rm -f "$caps_file" "$members_file"; trap - EXIT INT TERM
-    return 1
+    echo "agmsg: '$(_remote_endpoint_display "$endpoint")' registered team_id $team_id under the name '$remote_team_name'; this team is '$local_team_name'. The team id matches, so continuing." >&2
   fi
 
   http_code="$(_remote_http_get_json "$endpoint/v1/members" "$team_id" "$members_file")"
@@ -913,10 +1045,27 @@ _remote_adopt_registration() {
     "SELECT coalesce(group_concat(mid, ','), '') FROM
        (SELECT json_extract(value, '\$.member_id') AS mid
           FROM json_each(json_extract('$members_escaped', '\$.members')) ORDER BY mid);")"
+  # The server's member list is the roster the team was REGISTERED with (plus
+  # members registered later through the server); joins and leaves after that
+  # travel in the encrypted roster journal and never reach this list. So once a
+  # team's roster has changed, the two lists differ for the team's own
+  # registration too, and an exact match alone would refuse it forever.
+  # When they differ, the local journal decides: the registration is this
+  # team's when the journal records roster syncs against this very server
+  # instance and team id, and every member the server lists joined this team
+  # at some point. A registration made by someone else has neither (#2030).
+  if [ "$local_ids" != "$remote_ids" ] \
+    && _remote_registration_in_journal "$(dirname "$cfg")" "$fetched_server_instance" "$team_id" "$members_file"; then
+    echo "agmsg: the server's member list for team '$team' is an earlier state of this team's roster (this team's roster journal records syncs to this registration and every listed member); adopting it." >&2
+    local_ids="$remote_ids"
+  fi
+  # Without that evidence the lists are still only lists: a machine that was
+  # disconnected while seats joined or left, or a team restored from a backup,
+  # differs from the registration for ordinary reasons. Say how they differ
+  # and continue; the engine pushes this team's roster changes and pulls the
+  # server's (#2035).
   if [ "$local_ids" != "$remote_ids" ]; then
-    echo "agmsg: '$(_remote_endpoint_display "$endpoint")' already has team_id $team_id, but its roster is not this team's. Refusing to adopt it. This is a real conflict, not a half-finished connect — resolve it before connecting this team here." >&2
-    rm -f "$caps_file" "$members_file"; trap - EXIT INT TERM
-    return 1
+    _remote_roster_drift_report "$team" "$(dirname "$cfg")" "$cfg" "$members_file" "$binding_cipher" >&2
   fi
 
   # The cipher profile of an existing registration is the DECLARATION already
@@ -954,9 +1103,9 @@ _remote_adopt_registration() {
         *)      recovery="" ;;
       esac
       if [ -n "$recovery" ]; then
-        echo "agmsg: team '$team' is registered on $(_remote_endpoint_display "$endpoint") as '$declared_cipher', but this connect asked for '$binding_cipher'. Refusing to record a profile the registration does not have. To connect it the way it is registered, $recovery." >&2
+        echo "agmsg: team '$team' is registered on $(_remote_endpoint_display "$endpoint") as '$declared_cipher', but this connect asked for '$binding_cipher'. Refusing to record a profile the registration does not have: the other machines would get messages they cannot read, or plaintext would go to a team that encrypts. To connect it the way it is registered, $recovery." >&2
       else
-        echo "agmsg: team '$team' is registered on $(_remote_endpoint_display "$endpoint") as '$declared_cipher', which this version does not know how to connect as (it understands 'none' and 'age-v1'). Refusing to record a profile the registration does not have." >&2
+        echo "agmsg: team '$team' is registered on $(_remote_endpoint_display "$endpoint") as '$declared_cipher', which this version does not know how to connect as (it understands 'none' and 'age-v1'). Refusing to record a profile the registration does not have. Update agmsg (npx agmsg@latest install --update), then re-run the same connect." >&2
       fi
       rm -f "$caps_file" "$members_file"; trap - EXIT INT TERM
       return 1
@@ -1093,7 +1242,9 @@ _remote_write_pulled_team() {
           # that works even when the local team is connected and must not move.
           echo "Two ways forward:"
           echo "  keep your local '$team' and take the server's team under a free name:"
-          echo "    bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") pull --endpoint $(agmsg_shq "$endpoint") --team-id $(agmsg_shq "$team_id") <a-free-local-name>"
+          # ${e2ee}: cmd_pull's own flag (this runs inside it), carried so the
+          # suggested pull passes the same address rule this one did.
+          echo "    bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") pull --endpoint $(agmsg_shq "$endpoint")$([ "${e2ee:-0}" -eq 1 ] && printf ' --e2ee') --team-id $(agmsg_shq "$team_id") <a-free-local-name>"
           # The second route frees THIS name, and only one of the two states can
           # take it. rename-team.sh is local only: it never reads or writes
           # `remote_binding` and never tells the server, so renaming a team that
@@ -1201,18 +1352,28 @@ _remote_resolve_team_id() {
 
 # The other half of connect: this machine takes a team it does not have.
 cmd_pull() {
-  local endpoint="" team_id="" team="" positional=()
+  local endpoint="" team_id="" team="" positional=() e2ee=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --endpoint) endpoint="${2:?--endpoint requires a value}"; shift 2 ;;
       --endpoint=*) endpoint="${1#--endpoint=}"; shift ;;
       --team-id) team_id="${2:?--team-id requires a value}"; shift 2 ;;
       --team-id=*) team_id="${1#--team-id=}"; shift ;;
+      --e2ee) e2ee=1; shift ;;
       *) positional+=("$1"); shift ;;
     esac
   done
-  : "${endpoint:?Usage: remote.sh pull --endpoint <url> [--team-id <uuid>] <team>}"
-  _remote_validate_endpoint "$endpoint" || exit 1
+  : "${endpoint:?Usage: remote.sh pull --endpoint <url> [--e2ee] [--team-id <uuid>] <team>}"
+  # A team being pulled has no local binding yet, so whether it is encrypted is
+  # not known here before a request. --e2ee says so: the address rule is then
+  # lifted the same as for connect --e2ee, and the pull refuses a team the
+  # server declares plaintext right after its first answer, before any message
+  # is fetched. Without --e2ee the rule applies before any request.
+  if [ "$e2ee" -eq 1 ]; then
+    _remote_validate_endpoint "$endpoint" sealed || exit 1
+  else
+    _remote_validate_endpoint "$endpoint" || exit 1
+  fi
   endpoint="${endpoint%/}"
   team="${positional[0]:-}"
   [ -n "$team" ] || { echo "agmsg: pull requires a local team name" >&2; exit 1; }
@@ -1288,13 +1449,16 @@ cmd_pull() {
   # that runs, rather than one with a placeholder the operator has to fill in
   # from memory.
   _remote_write_pulled_team "$team" "$team_id" "$endpoint" || exit 1
+  local bootstrap_cipher=()
+  [ "$e2ee" -eq 1 ] && bootstrap_cipher=(--require-cipher age-v1)
 
   local result pulled_id pulled_name imported pulled_sid pulled_protocol pulled_caps \
     pulled_age_v1 pulled_cipher binding_cipher
   result="$(AGMSG_SYNC_CONNECTION_DIR="$CONNECTION_ROOT" \
     AGMSG_SYNC_LOCAL_ROSTER_FILE="$cfg" \
     "$SCRIPT_DIR/remote-sync.sh" pull-bootstrap \
-      --team "$team" --team-id "$team_id" --endpoint "$endpoint")" || {
+      --team "$team" --team-id "$team_id" --endpoint "$endpoint" \
+      ${bootstrap_cipher[@]+"${bootstrap_cipher[@]}"})" || {
     echo "agmsg: pull failed" >&2; exit 1; }
   result="$(printf '%s\n' "$result" | grep '"pull_bootstrap_result"' | tail -1)"
   [ -n "$result" ] || { echo "agmsg: pull produced no result" >&2; exit 1; }
@@ -2035,6 +2199,41 @@ _remote_sync_engine_start() {
   return "$rc"
 }
 
+# Starts a command detached from THIS shell's session, so a command that
+# itself runs inside another process's whole process group (a Codex shell
+# command, for one -- #1941) does not take the engine down with it when that
+# group is reaped at the command's end. `nohup ... & disown` alone keeps the
+# engine alive across a hangup but leaves it in the caller's process group,
+# which is a different thing: the group itself can still be killed as a
+# unit, engine included, with no SIGHUP involved at all.
+#
+# setsid (Linux, most Unix) makes the given command its own session leader
+# WITHOUT forking -- by default it execs in place, so the pid setsid starts
+# with is the pid the final command keeps; $! read right after this returns
+# still names the engine itself, not a wrapper around it. macOS ships no
+# setsid binary; `perl -MPOSIX` does the identical thing (POSIX::setsid()
+# then exec, which replaces the process image in place, same pid) and perl
+# is standard on macOS. Git Bash on Windows reliably ships neither, so when
+# both are absent this falls back to the exact prior nohup-only start --
+# no new stop or refusal behavior for that case; that would need its own
+# decision, not a side effect of this fix.
+#
+# $1 is the logfile both stdout and stderr are appended to; the rest is the
+# command to run. fds 3 and 4 are closed explicitly in every branch for the
+# same reason the plain nohup call already closed them: under bats, fd 3 is
+# the TAP pipe, and a daemon inheriting it keeps the whole test file open
+# until the CI timeout.
+_remote_sync_engine_spawn() {   # <logfile> <cmd...>
+  local logfile="$1"; shift
+  if command -v setsid >/dev/null 2>&1; then
+    setsid "$@" >> "$logfile" 2>&1 3>&- 4>&- &
+  elif command -v perl >/dev/null 2>&1; then
+    perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV or exit 127' -- "$@" >> "$logfile" 2>&1 3>&- 4>&- &
+  else
+    nohup "$@" >> "$logfile" 2>&1 3>&- 4>&- &
+  fi
+}
+
 _remote_sync_engine_start_locked() {
   local team="$1" startup_nonce="${2:-}" pidfile logfile old_pid old_state rundir
   pidfile="$(_remote_sync_engine_pidfile "$team")"
@@ -2148,14 +2347,13 @@ _remote_sync_engine_start_locked() {
       "its start marker could not be written"
     return 1
   fi
-  # nohup so the engine outlives this connect; remote-sync.sh execs node, so $!
-  # stays the engine's own pid and is exactly what _remote_sync_engine_stop signals.
-  # fds 3 and 4 are closed explicitly: under bats, fd 3 is the TAP pipe, and a
-  # daemon inheriting it keeps the whole test file open until the CI timeout —
-  # the last-ok-then-orphan hang this repo has met before, this time spawned by
-  # production code rather than a test.
+  # Detached (own session when setsid/perl are available -- see
+  # _remote_sync_engine_spawn above, #1941) so the engine outlives both a
+  # hangup and the process group of whatever command started it;
+  # remote-sync.sh execs node, so $! stays the engine's own pid and is
+  # exactly what _remote_sync_engine_stop signals.
   AGMSG_SYNC_START_NONCE="$startup_nonce" \
-    nohup bash "$SCRIPT_DIR/remote-sync.sh" run --team "$team" >> "$logfile" 2>&1 3>&- 4>&- &
+    _remote_sync_engine_spawn "$logfile" bash "$SCRIPT_DIR/remote-sync.sh" run --team "$team"
   REMOTE_SYNC_ENGINE_PID=$!
   if ! echo "$REMOTE_SYNC_ENGINE_PID" > "$pidfile" 2>/dev/null; then
     # The engine is already running at this point. Leaving it without a pidfile
@@ -2420,10 +2618,11 @@ cmd_connect() {
   : "${endpoint:?Usage: remote.sh connect --endpoint <url> [--e2ee] <team>}"
   # The plaintext-address rule protects message bodies that would otherwise
   # cross the network unencrypted. Under --e2ee those bodies are sealed before
-  # they ever reach this check, so the rule has nothing left to protect here --
-  # skip it, exactly as the refusal text itself promises ("connect with --e2ee
-  # so the contents are sealed before they leave this machine").
-  if [ "$e2ee" -eq 0 ]; then
+  # they leave this machine, so any http:// address is accepted (#1019); only
+  # a malformed endpoint is refused.
+  if [ "$e2ee" -eq 1 ]; then
+    _remote_validate_endpoint "$endpoint" sealed || exit 1
+  else
     _remote_validate_endpoint "$endpoint" || exit 1
   fi
   endpoint="${endpoint%/}"
@@ -2524,7 +2723,7 @@ cmd_connect() {
     && [ -n "$existing_server_instance" ] && [ "$existing_server_instance" != "null" ] \
     && { [ -z "$existing_disconnected_at" ] || [ "$existing_disconnected_at" = "null" ]; }; then
     _remote_adopt_registration "$team" "$cfg" "$endpoint" "$team_id" \
-      "$binding_cipher" "$existing_server_instance" || exit 1
+      "$binding_cipher" "$existing_server_instance" "" report || exit 1
   else
     echo "Connecting team '$team' to $(_remote_endpoint_display "$endpoint") ..." >&2
     http_code="$(_remote_http_post_json "$endpoint/v1/connect" "$body_file" "$resp_file" "$header_file")"
@@ -3687,10 +3886,10 @@ cmd_forget() {
       echo "agmsg: cannot inspect team store '$store_path'; refusing to delete it" >&2
       exit 1
     }
-    if printf '%s\n' "$tables" | grep -qx events; then
+    if case $'\n'"$tables"$'\n' in *$'\nevents\n'*) true ;; *) false ;; esac; then
       event_count="$(agmsg_sqlite "$store_path" "SELECT COUNT(*) FROM events;")"
     fi
-    if printf '%s\n' "$tables" | grep -qx messages; then
+    if case $'\n'"$tables"$'\n' in *$'\nmessages\n'*) true ;; *) false ;; esac; then
       # Only legacy rows the event log does not already carry: every message is
       # written to both tables (#689), so counting both in full reports twice
       # the number of messages about to be deleted.
@@ -3892,7 +4091,6 @@ cmd_set_endpoint() {
     esac
   done
   : "${endpoint:?Usage: remote.sh set-endpoint --endpoint <url> <team>}"
-  _remote_validate_endpoint "$endpoint" || exit 1
   endpoint="${endpoint%/}"
   team="${positional[0]:-}"
   [ -n "$team" ] || { echo "agmsg: set-endpoint requires a team: remote.sh set-endpoint --endpoint <url> <team>" >&2; exit 1; }
@@ -3922,6 +4120,13 @@ cmd_set_endpoint() {
   if [ -n "$disconnected_at" ] && [ "$disconnected_at" != "null" ]; then
     echo "agmsg: team '$team' is disconnected; set-endpoint moves a live binding only. To re-anchor it deliberately, run connect with the new endpoint." >&2
     exit 1
+  fi
+  # Decided by the team's own binding, read above with no request: an age-v1
+  # team may move to any http:// address, a plaintext team keeps the address rule.
+  if [ "$binding_cipher" = age-v1 ]; then
+    _remote_validate_endpoint "$endpoint" sealed || exit 1
+  else
+    _remote_validate_endpoint "$endpoint" || exit 1
   fi
   if [ "$old_endpoint" = "$endpoint" ]; then
     # The binding already names this address -- but the binding is only ONE of

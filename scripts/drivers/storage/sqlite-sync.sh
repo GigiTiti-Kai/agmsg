@@ -1333,6 +1333,12 @@ storage_sync_apply_pull() {
     _sqlite_sync_apply_fail "the page produced no readable record count"
     _sqlite_sync_why; return 13
   fi
+  # The local event ids of the whole page at once: a `$(compat_uuid7)` per
+  # imported message was a subshell plus date, head, od and tr each time, the
+  # largest per-message cost left in this loop (measured: ~9 process launches
+  # per message). One call makes them all; the loop below takes the next one.
+  local uuid7s
+  uuid7s=$(compat_uuid7_bulk "$page_count") || { _sqlite_sync_apply_fail; _sqlite_sync_why; return 13; }
   record_index=0
   while [ "$record_index" -lt "$page_count" ]; do
     record_index=$((record_index + 1))
@@ -1505,7 +1511,9 @@ storage_sync_apply_pull() {
         echo "agmsg: storage sync apply received an importable message without its projection" >&2
         _sqlite_sync_apply_fail; _sqlite_sync_why; return 13;
       }
-      local_id=$(compat_uuid7) || { _sqlite_sync_apply_fail; _sqlite_sync_why; return 13; }
+      local_id="${uuid7s%%$'\n'*}"
+      [ -n "$local_id" ] || { _sqlite_sync_apply_fail; _sqlite_sync_why; return 13; }
+      uuid7s="${uuid7s#*$'\n'}"
       printf "%s\n" "
         INSERT INTO events(type,id,team,from_agent,to_agent,body,at)
         SELECT 'message_sent','$local_id','$tl','$from_q',
@@ -1609,7 +1617,71 @@ storage_sync_apply_pull() {
        AND NOT EXISTS(SELECT 1 FROM sync_quarantine qx
          WHERE qx.server_instance_id=c.server_instance_id
            AND qx.remote_team_id=c.remote_team_id
-           AND qx.protocol_version=c.protocol_version AND qx.wire_id=c.wire_id);"
+           AND qx.protocol_version=c.protocol_version AND qx.wire_id=c.wire_id);" || return $?
+  # After the outcomes above are read: they report the rows of this page.
+  _sqlite_sync_quarantine_sweep "$db" || true
+}
+
+# Removes quarantine rows that only repeat a stored message (#1966): status
+# imported or reconciled, no reason, and a sync_messages row with the same
+# wire id, server sequence and envelope. Everything a later pull asks of such a
+# row (is this sequence mapped to another wire id, does this wire id carry
+# another envelope) the sync_messages row answers identically, and the read
+# frontier holds the sequence through that row too, so nothing else needs it.
+# A row with a reason, any other status, or no matching mapping is kept.
+#
+# One sqlite3 process runs the batches as separate statements, so the writer
+# lock is taken once per batch of 100 rows and released between them, never held
+# for the backlog. The process takes the lock again the moment it lets go, so
+# another writer is not let in between the batches: it waits for the whole call,
+# however many batches there are. What bounds that wait is the time the call may
+# run: before each batch a guard statement checks that less than 200 ms have
+# passed since the call began, and past that it fails a CHECK on a temp table,
+# which `.bail on` turns into the end of the script. Nothing after it runs, so a
+# call past its deadline scans nothing (a test inside the DELETE would not do:
+# SQLite visits every candidate row and tests it per row). 100 batches are the
+# outer limit and the rest is taken on the next pull. On a store with a
+# 43,000-row backlog one call of 100 batches took up to 2.1 s here; the cause of
+# the failed writes that led to this is not established (they were not
+# reproduced), so this bounds what the cleanup can add rather than removing a
+# known cause. A failure is reported and retried on the next pull, never fatal:
+# the page it follows has already been applied.
+_sqlite_sync_quarantine_sweep_sql() {   # <deadline-ms>
+  local batch n=0
+  batch="DELETE FROM sync_quarantine WHERE rowid IN (
+    SELECT q.rowid FROM sync_quarantine q
+     WHERE q.status IN ('imported','reconciled') AND COALESCE(q.reason,'')=''
+       AND EXISTS(SELECT 1 FROM sync_messages m
+         WHERE m.server_instance_id=q.server_instance_id
+           AND m.remote_team_id=q.remote_team_id
+           AND m.protocol_version=q.protocol_version AND m.wire_id=q.wire_id
+           AND m.server_seq=q.server_seq AND m.envelope_v=q.envelope_v
+           AND m.cipher=q.cipher AND COALESCE(m.key_id,'')=COALESCE(q.key_id,'')
+           AND m.blob=q.blob)
+     LIMIT 100);"
+  # The clock and the guard live in sqlite's temp database, so they take no lock
+  # on the store.
+  printf '.bail on\nCREATE TEMP TABLE sweep_clock AS SELECT julianday('"'"'now'"'"') AS t0;\n'
+  printf 'CREATE TEMP TABLE sweep_guard(sweep_deadline_ok INTEGER CHECK(sweep_deadline_ok=1));\n'
+  while [ "$n" -lt 100 ]; do
+    printf "INSERT INTO temp.sweep_guard SELECT CASE WHEN (julianday('now')-(SELECT t0 FROM temp.sweep_clock))*86400000 < %s THEN 1 ELSE 0 END;\n%s\n" "$1" "$batch"
+    n=$((n + 1))
+  done
+}
+
+_sqlite_sync_quarantine_sweep() {
+  local db="$1" deadline_ms="${AGMSG_SYNC_SWEEP_MS:-200}" err rc=0
+  case "$deadline_ms" in ''|*[!0-9]*) deadline_ms=200 ;; esac
+  agmsg_sqlite_warm
+  err="$(_sqlite_sync_quarantine_sweep_sql "$deadline_ms" | agmsg_sqlite "$db" 2>&1 >/dev/null)" || rc=$?
+  # Running out of time is the guard's CHECK failing: the intended end of a call.
+  if [ "$rc" -ne 0 ]; then
+    case "$err" in
+      *sweep_deadline_ok*) return 0 ;;
+    esac
+    echo "agmsg: storage sync could not clean up imported quarantine rows (#1966); it is retried on the next pull" >&2
+    return 1
+  fi
 }
 
 # Emits durable blocking envelopes for explicit decrypt/import reprocessing.
@@ -1857,9 +1929,15 @@ EOF
     DELETE FROM sync_read_prepared WHERE local_team='$tl'
       AND server_instance_id='$server' AND remote_team_id='$remote'
       AND protocol_version=$protocol AND driver_generation='$generation';
-    INSERT INTO sync_read_prepared
-      (local_team,server_instance_id,remote_team_id,protocol_version,
-       driver_generation,member_id,server_seq)
+    -- Every held sequence once, with what the frontier walk needs from it.
+    -- The walk used to run over this set once per member, so its cost was
+    -- members x messages, all inside this write transaction: 64 members over
+    -- 48,766 pulled messages held the store for ~8 s, past every other
+    -- writer's 5 s busy timeout. Now the set is built once and each member
+    -- reads it through indexed lookups and its own messages only.
+    CREATE TEMP TABLE read_held(seq INTEGER NOT NULL,viol INTEGER NOT NULL,
+      to_agent TEXT,local_position INTEGER,msg_id TEXT);
+    INSERT INTO read_held(seq,viol,to_agent,local_position,msg_id)
     WITH held AS (
       -- The sequence space this client is expected to hold (#968): every
       -- message in quarantine, plus every sequence the roster driver applied
@@ -1880,56 +1958,124 @@ EOF
                          WHERE q.local_team='$tl' AND q.server_instance_id='$server'
                            AND q.remote_team_id='$remote' AND q.protocol_version=$protocol
                            AND q.driver_generation='$generation'
-                           AND CAST(q.server_seq AS INTEGER)=r.server_seq)
-    ), ordered AS (
-      SELECT rm.member_id,rm.agent,CAST(rm.remote_server_seq AS INTEGER) AS base,
-             CAST(b.transport_cursor AS INTEGER) AS tip,
-             h.seq,h.status,h.roster,m.local_position,e.to_agent,
-             ROW_NUMBER() OVER(PARTITION BY rm.member_id ORDER BY h.seq) AS rn
-        FROM sync_read_members rm JOIN sync_bindings b
-          ON b.local_team=rm.local_team AND b.server_instance_id=rm.server_instance_id
-         AND b.remote_team_id=rm.remote_team_id AND b.protocol_version=rm.protocol_version
-         AND b.driver_generation=rm.driver_generation
-        LEFT JOIN held h ON h.local_team=rm.local_team
-         AND h.server_instance_id=rm.server_instance_id AND h.remote_team_id=rm.remote_team_id
-         AND h.protocol_version=rm.protocol_version AND h.driver_generation=rm.driver_generation
-         AND h.seq>CAST(rm.remote_server_seq AS INTEGER)
-         AND h.seq<=MIN(CAST(b.transport_cursor AS INTEGER),$current)
-        LEFT JOIN sync_messages m ON m.server_instance_id=rm.server_instance_id
-         AND m.remote_team_id=rm.remote_team_id AND m.protocol_version=rm.protocol_version
-         AND m.wire_id=h.wire_id
-        LEFT JOIN events e ON e.seq=m.local_position
-       WHERE rm.local_team='$tl' AND rm.server_instance_id='$server'
-         AND rm.remote_team_id='$remote' AND rm.protocol_version=$protocol
-         AND rm.driver_generation='$generation' AND rm.active=1
-         AND rm.name_mismatch=0
-    ), bad AS (
+                           AND q.server_seq=CAST(r.server_seq AS TEXT))
+      UNION ALL
+      -- Both NOT EXISTS lookups above and below compare server_seq as the
+      -- stored TEXT, which is canonical: the sync engine validates every pull
+      -- sequence and push ack against /^(0|[1-9][0-9]*)$/ before this driver
+      -- writes it, unchanged since the first sync release. So they go through sync_quarantine's UNIQUE(...,server_seq) index. Wrapped in
+      -- CAST they could not, and each row scanned the team's whole quarantine:
+      -- messages x quarantine inside this write transaction, 548 s on a
+      -- 32,000-message store with half its quarantine swept, holding the store
+      -- so every send failed.
+      -- A message whose quarantine row the cleanup removed (#1966) is held by
+      -- its mapping: the cursor only passes a sequence in the same transaction
+      -- that quarantines it, and the cleanup removes only imported/reconciled
+      -- rows that have an identical mapping, so a mapping with a server
+      -- sequence at or below the cursor is the same fact the row was.
+      SELECT m.local_team,m.server_instance_id,m.remote_team_id,m.protocol_version,
+             m.driver_generation,CAST(m.server_seq AS INTEGER),
+             CASE WHEN m.direction='pull' THEN 'imported' ELSE 'reconciled' END,m.wire_id,
+             EXISTS(SELECT 1 FROM roster_read_seqs r
+                     WHERE r.server_seq=CAST(m.server_seq AS INTEGER))
+        FROM sync_messages m
+       WHERE m.local_team='$tl' AND m.server_instance_id='$server'
+         AND m.remote_team_id='$remote' AND m.protocol_version=$protocol
+         AND m.driver_generation='$generation' AND m.server_seq IS NOT NULL
+         AND NOT EXISTS(SELECT 1 FROM sync_quarantine q
+                         WHERE q.local_team='$tl' AND q.server_instance_id='$server'
+                           AND q.remote_team_id='$remote' AND q.protocol_version=$protocol
+                           AND q.driver_generation='$generation'
+                           AND q.server_seq=m.server_seq)
+    ), joined AS (
       -- A roster sequence is accounted for by being a roster sequence: it has
       -- no message mapping and never will. Everything else keeps the strict
       -- reading -- a message sequence with no mapping, or missing from the
       -- space entirely, is still a hole, so a lost message still pins.
-      SELECT member_id,MIN(base+rn) AS seq FROM ordered
-       WHERE seq IS NULL OR seq<>base+rn OR status NOT IN ('imported','reconciled')
-          OR (local_position IS NULL AND roster=0)
-          OR (to_agent=agent AND local_position>COALESCE((SELECT local_position
-                FROM read_cursors c WHERE c.team='$tl' AND c.agent=ordered.agent),0)
-              AND NOT EXISTS(SELECT 1 FROM events r WHERE r.type='message_read'
-                AND r.team='$tl' AND r.agent=ordered.agent
-                AND r.msg_id=(SELECT id FROM events se WHERE se.seq=ordered.local_position)))
-       GROUP BY member_id
+      SELECT h.seq,
+             CASE WHEN h.status NOT IN ('imported','reconciled')
+                    OR (m.local_position IS NULL AND h.roster=0) THEN 1 ELSE 0 END AS viol,
+             e.to_agent,m.local_position,e.id AS msg_id
+        FROM held h
+        LEFT JOIN sync_messages m ON m.server_instance_id=h.server_instance_id
+         AND m.remote_team_id=h.remote_team_id AND m.protocol_version=h.protocol_version
+         AND m.wire_id=h.wire_id
+        LEFT JOIN events e ON e.seq=m.local_position
     )
-    SELECT '$tl','$server','$remote',$protocol,'$generation',rm.member_id,
-      CAST(MAX(CAST(rm.remote_server_seq AS INTEGER),
-      MIN(CAST(b.transport_cursor AS INTEGER),$current,COALESCE(bad.seq-1,$current))) AS TEXT)
-      FROM sync_read_members rm JOIN sync_bindings b
-        ON b.local_team=rm.local_team AND b.server_instance_id=rm.server_instance_id
-       AND b.remote_team_id=rm.remote_team_id AND b.protocol_version=rm.protocol_version
-       AND b.driver_generation=rm.driver_generation
-      LEFT JOIN bad ON bad.member_id=rm.member_id
-     WHERE rm.local_team='$tl' AND rm.server_instance_id='$server'
-       AND rm.remote_team_id='$remote' AND rm.protocol_version=$protocol
-       AND rm.driver_generation='$generation' AND rm.active=1
-       AND rm.name_mismatch=0;
+    SELECT seq,viol,to_agent,local_position,msg_id FROM joined;
+    CREATE INDEX temp.read_held_agent ON read_held(to_agent,seq);
+    -- One row per distinct sequence: whether any row at it fails on its own,
+    -- and whether it is held twice (a duplicate shifts every later row number
+    -- in the per-member walk this replaces, which read as a hole at seq+1).
+    CREATE TEMP TABLE read_seq(seq INTEGER PRIMARY KEY,viol INTEGER NOT NULL,dup INTEGER NOT NULL);
+    INSERT INTO read_seq SELECT seq,MAX(viol),COUNT(*)>1 FROM read_held GROUP BY seq;
+    -- The first missing sequence after each held run. The largest sequence
+    -- (9223372036854775807, the bound current_seq is held to) has no next
+    -- one: seq+1 would overflow, and nothing above it can be within top.
+    CREATE TEMP TABLE read_gap(seq INTEGER PRIMARY KEY);
+    INSERT INTO read_gap SELECT s.seq+1 FROM read_seq s
+     WHERE s.seq<9223372036854775807
+       AND NOT EXISTS(SELECT 1 FROM read_seq n WHERE n.seq=s.seq+1);
+    INSERT INTO sync_read_prepared
+      (local_team,server_instance_id,remote_team_id,protocol_version,
+       driver_generation,member_id,server_seq)
+    WITH members AS (
+      SELECT rm.member_id,rm.agent,CAST(rm.remote_server_seq AS INTEGER) AS base,
+             CAST(b.transport_cursor AS INTEGER) AS tip,
+             MIN(CAST(b.transport_cursor AS INTEGER),$current) AS top
+        FROM sync_read_members rm JOIN sync_bindings b
+          ON b.local_team=rm.local_team AND b.server_instance_id=rm.server_instance_id
+         AND b.remote_team_id=rm.remote_team_id AND b.protocol_version=rm.protocol_version
+         AND b.driver_generation=rm.driver_generation
+       WHERE rm.local_team='$tl' AND rm.server_instance_id='$server'
+         AND rm.remote_team_id='$remote' AND rm.protocol_version=$protocol
+         AND rm.driver_generation='$generation' AND rm.active=1
+         AND rm.name_mismatch=0
+    ), runs AS (
+      -- hole is the first sequence after base that is not held, so
+      -- base+1..hole-1 is the unbroken run a member's frontier can cover.
+      -- It is NULL when the run reaches the largest sequence, which has no
+      -- next one in read_gap: the run then ends at top, never nowhere.
+      SELECT members.*,
+             CASE WHEN NOT EXISTS(SELECT 1 FROM read_seq s WHERE s.seq=members.base+1)
+                  THEN members.base+1
+                  ELSE (SELECT MIN(g.seq) FROM read_gap g WHERE g.seq>members.base+1) END AS hole
+        FROM members
+    ), bad AS (
+      -- The first sequence this member's frontier must stop before, or NULL.
+      -- Same reading as the per-member row walk it replaces:
+      --   - nothing held in (base, top] at all: base+1;
+      --   - a hole with something held above it, up to top: the hole;
+      --   - inside the run: a sequence that fails on its own, a duplicate
+      --     (as seq+1), or one of the member's own messages that is past its
+      --     read cursor and not marked read.
+      SELECT runs.member_id,(SELECT MIN(v) FROM (
+          SELECT runs.base+1 AS v
+           WHERE NOT EXISTS(SELECT 1 FROM read_seq s
+                             WHERE s.seq>runs.base AND s.seq<=runs.top)
+          UNION ALL
+          SELECT runs.hole
+           WHERE EXISTS(SELECT 1 FROM read_seq s
+                         WHERE s.seq>runs.hole AND s.seq<=runs.top)
+          UNION ALL
+          SELECT MIN(s.seq) FROM read_seq s
+           WHERE s.seq>runs.base AND s.seq<=MIN(runs.top,COALESCE(runs.hole-1,runs.top)) AND s.viol=1
+          UNION ALL
+          SELECT MIN(s.seq)+1 FROM read_seq s
+           WHERE s.seq>runs.base AND s.seq<=MIN(runs.top,COALESCE(runs.hole-1,runs.top)) AND s.dup=1
+          UNION ALL
+          SELECT MIN(h.seq) FROM read_held h
+           WHERE h.to_agent=runs.agent
+             AND h.seq>runs.base AND h.seq<=MIN(runs.top,COALESCE(runs.hole-1,runs.top))
+             AND h.local_position>COALESCE((SELECT local_position FROM read_cursors c
+                   WHERE c.team='$tl' AND c.agent=runs.agent),0)
+             AND NOT EXISTS(SELECT 1 FROM events r WHERE r.type='message_read'
+                   AND r.team='$tl' AND r.agent=runs.agent AND r.msg_id=h.msg_id))) AS seq
+        FROM runs
+    )
+    SELECT '$tl','$server','$remote',$protocol,'$generation',runs.member_id,
+      CAST(MAX(runs.base,MIN(runs.tip,$current,COALESCE(bad.seq-1,$current))) AS TEXT)
+      FROM runs JOIN bad ON bad.member_id=runs.member_id;
     COMMIT;" >/dev/null || { _sqlite_sync_why; return 13; }
 
   _sqlite_data "$team" "SELECT json_object('type','sync_read_frontier','member_id',f.member_id,
@@ -2135,7 +2281,8 @@ storage_sync_apply_read_state() {
      WHERE rm.local_team='$tl' AND rm.server_instance_id='$server'
        AND rm.remote_team_id='$remote' AND rm.protocol_version=$protocol
        AND rm.driver_generation='$generation' AND rm.active=1 AND e.to_agent=rm.agent
-       AND (m.direction='push' OR q.status IN ('imported','reconciled'))
+       AND (m.direction='push' OR q.status IN ('imported','reconciled')
+            OR q.wire_id IS NULL)
        AND (CAST(m.server_seq AS INTEGER)<=CAST(rm.remote_server_seq AS INTEGER)
          OR EXISTS(SELECT 1 FROM sync_read_remote_exact x
            WHERE x.local_team=rm.local_team AND x.server_instance_id=rm.server_instance_id

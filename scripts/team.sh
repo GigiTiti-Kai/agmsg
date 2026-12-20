@@ -306,6 +306,19 @@ _member_status() {
     fi
   fi
   delivery="$(_member_delivery "$type" "$project")"
+  # On agmsgd, a Claude Code member's own record decides whether agmsgd can reach
+  # it (#2095), not the project's mode: the project-level note is replaced by
+  # what that record says.
+  if [ "$type" = claude-code ]; then
+    case "$delivery" in
+      agmsgd\ \(*|agmsgd)
+        # shellcheck disable=SC1091
+        if . "$SCRIPT_DIR/lib/seat-destination.sh" 2>/dev/null; then
+          delivery="agmsgd ($(agmsg_seat_destination_describe "$(agmsg_seat_destination_state "$team" "$agent")" "$agent"))"
+        fi
+        ;;
+    esac
+  fi
   if [ "$_agmsg_pl_rc" -ne 0 ] || ! declare -F agmsg_spawn_path >/dev/null 2>&1; then
     reason=terminal_support_not_loaded
     _emit_unknown_row "$agent" "$type" "$project" unknown "unknown:$reason" \
@@ -349,6 +362,21 @@ EOF
     IFS="$(printf '\t')" read -r activity _actual_label _expected_label _actual_key _expected_key _actual_session _expected_session pane_label agent_key cli_session consistency <<EOF
 $identity
 EOF
+    # A wrong session name the seat itself skipped renaming (its own pane could
+    # not be proved when it tried) says so, and what repairs it, in the human
+    # table only; the JSON cell stays the observation (#2050).
+    case "$OUTPUT_MODE:$cli_session" in
+      json:*) ;;
+      *:mismatch\(*)
+        if declare -F agmsg_role_session_get >/dev/null 2>&1 \
+           || { [ -r "$SKILL_DIR/scripts/lib/role-session.sh" ] && . "$SKILL_DIR/scripts/lib/role-session.sh" 2>/dev/null; }; then
+          local _rename_result
+          _rename_result="$(agmsg_role_session_get "$team" "$agent" rename_result 2>/dev/null)" || _rename_result=""
+          case "$_rename_result" in
+            skipped:*) cli_session="$cli_session; the seat skipped renaming its session ($_rename_result); running fix in that seat renames it" ;;
+          esac
+        fi ;;
+    esac
     # The location probe already ran, above, as a genuine per-target reachability
     # check (each driver's terminal_where targets THIS pane's own recorded
     # socket, not the caller's -- see agmsg_team_reach's own header for why that

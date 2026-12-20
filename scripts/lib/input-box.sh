@@ -159,11 +159,80 @@ agmsg_input_box_locate() {
   fi
 }
 
-# Boxed style (Claude Code): the input sits between the LAST two lines whose
-# STYLE-STRIPPED content starts with a run of 20+ "─" — the top rule also
-# carries the pane's own label after its run, the bottom rule is unbroken.
-# Echoes every line strictly between that pair, styling intact (the box's
-# full content, marker line included, multi-line drafts and all).
+# The length (in repeats of the single rule character) of <plain>'s LEADING
+# run of "─", bounded so a corrupted/huge line cannot loop unboundedly.
+# Herdr mixes two different rule widths on one screen (measured live,
+# 2026-11-13): a short ~60-char rule separates scrollback TURNS, a long
+# ~120-char (full pane width) rule bounds the live input box. Both satisfy
+# "starts with 20+ dashes", so matching on "the rule prefix is present" alone
+# -- the ORIGINAL version of this function -- paired a short turn-separator
+# with an unrelated long rule further down and bracketed a PRIOR turn's own
+# "> ..." line as if it were the live box (antigravity's confirmation
+# screen, where that prior-turn line happened to start with the marker too).
+_agmsg_input_box_rule_run_len() {
+  local s="$1" rest unit="─"
+  rest="$(_agmsg_input_box_strip_rule_run "$s" lead)"
+  # ${#} counts characters under a UTF-8 locale and bytes under LC_ALL=C;
+  # dividing by the rule character's own ${#} gives the same count in both.
+  printf '%s\n' "$(( (${#s} - ${#rest}) / ${#unit} ))"
+}
+
+# Echoes <s> with its leading (<side> = lead) or trailing (<side> = trail)
+# run of "─" removed, at most 300 of them so a corrupted/huge line cannot
+# loop unboundedly.
+_agmsg_input_box_strip_rule_run() {
+  local s="$1" side="$2" unit="─" count=0
+  while [ "$count" -lt 300 ]; do
+    if [ "$side" = lead ]; then
+      case "$s" in "$unit"*) s="${s#"$unit"}" ;; *) break ;; esac
+    else
+      case "$s" in *"$unit") s="${s%"$unit"}" ;; *) break ;; esac
+    fi
+    count=$((count + 1))
+  done
+  printf '%s' "$s"
+}
+
+# True when <plain> (a style-stripped rule line) has the shape
+# "<run of ─> <label> <run of ─>": a leading rule run, ONE space, a
+# non-blank label that does not itself start with "─", ONE space, and at
+# least one trailing "─" ending the line. Trailing CR and spaces are
+# ignored: a herdr pane read ends every line in CR. An unbroken rule, or a
+# rule with anything else after its run, is not labeled.
+_agmsg_input_box_rule_is_labeled() {
+  local s unit="─" cr=$'\r'
+  s="$(_agmsg_input_box_strip_rule_run "$1" lead)"
+  while :; do
+    case "$s" in
+      *"$cr") s="${s%"$cr"}" ;;
+      *" ") s="${s% }" ;;
+      *) break ;;
+    esac
+  done
+  case "$s" in " "*) s="${s# }" ;; *) return 1 ;; esac
+  case "$s" in *"$unit") : ;; *) return 1 ;; esac
+  s="$(_agmsg_input_box_strip_rule_run "$s" trail)"
+  case "$s" in *" ") s="${s% }" ;; *) return 1 ;; esac
+  case "$s" in ''|"$unit"*) return 1 ;; esac
+  case "$s" in *[![:space:]]*) return 0 ;; esac
+  return 1
+}
+
+# Boxed style (Claude Code): the input sits between the LAST rule line on
+# the screen (bottom) and the NEAREST rule line above it (top), where a rule
+# line is one whose STYLE-STRIPPED content starts with a run of 20+ "─".
+# The pair is accepted when either
+#   - the two leading runs are the SAME length, or
+#   - the top rule carries a label ("──── <label> ─", see
+#     _agmsg_input_box_rule_is_labeled) and its run is SHORTER than the
+#     bottom's.
+# Claude Code draws the pane's own label into the top rule and both rules
+# span the pane, so a labeled top's run is shorter than the unbroken bottom
+# by the label's width. An UNLABELED top must still match the bottom's
+# length: a short unlabeled turn-separator and a long box rule (see above)
+# are never a real pair, however late in the screen either sits.
+# Echoes every line strictly between the matched pair, styling intact (the
+# box's full content, marker line included, multi-line drafts and all).
 _agmsg_input_box_raw_boxed() {
   local marker="$1" screen="$2" rule="$_AGMSG_INPUT_BOX_RULE20"
   local -a lines=() plain=()
@@ -174,15 +243,53 @@ _agmsg_input_box_raw_boxed() {
     n=$((n + 1))
   done <<<"$screen"
 
-  local top=-1 bottom=-1 i=0
-  while [ "$i" -lt "$n" ]; do
+  local top=-1 bottom=-1 bottom_run=0 i run
+  i=$((n - 1))
+  while [ "$i" -ge 0 ]; do
     case "${plain[$i]}" in
-      "$rule"*) top="$bottom"; bottom="$i" ;;
+      "$rule"*) bottom="$i"; bottom_run="$(_agmsg_input_box_rule_run_len "${plain[$i]}")"; break ;;
     esac
-    i=$((i + 1))
+    i=$((i - 1))
+  done
+  [ "$bottom" -ge 0 ] || return 1
+
+  # The top candidate is the NEAREST rule-shaped line above bottom -- never
+  # one found by skipping past a nearer rule that did not match and
+  # continuing further back. Skipping would let an OLDER matching-width
+  # rule, from an earlier and unrelated part of the screen, pair with
+  # bottom across whatever sits between them -- exactly the class of bug
+  # the same-width requirement above was meant to close, just one hop
+  # further out (review, 2026-11-14): a short turn-separator immediately
+  # above bottom's own section correctly fails the match, but continuing
+  # past it could still reach some OLD long rule from a much earlier turn
+  # and bracket everything after it (a stale "> ..." line included) as the
+  # live box. The nearest rule-shaped line decides the outcome outright,
+  # match or not; a non-rule line is still skipped (it is ordinary screen
+  # content, not a second candidate).
+  i=$((bottom - 1))
+  while [ "$i" -ge 0 ]; do
+    case "${plain[$i]}" in
+      "$rule"*)
+        run="$(_agmsg_input_box_rule_run_len "${plain[$i]}")"
+        if [ "$run" -eq "$bottom_run" ]; then
+          top="$i"
+        elif [ "$run" -lt "$bottom_run" ] \
+          && _agmsg_input_box_rule_is_labeled "${plain[$i]}"; then
+          # A labeled top rule is shorter than the bottom by the label's
+          # width (measured live on herdr: 114 vs 132 for a 15-character
+          # label in a 132-column pane). Requiring equal runs refused every
+          # labeled Claude Code box. The label's display width is not
+          # computed to close the gap exactly -- a CJK label takes two
+          # columns per character, which a character count cannot know --
+          # so a labeled top only has to be shorter than the bottom.
+          top="$i"
+        fi
+        break
+        ;;
+    esac
+    i=$((i - 1))
   done
   [ "$top" -ge 0 ] || return 1
-  [ "$bottom" -gt "$top" ] || return 1
 
   local marker_seen=0
   i=$((top + 1))
@@ -319,13 +426,24 @@ _agmsg_input_box_raw_flat() {
   return 0
 }
 
-# agmsg_input_box_is_real_draft <marker> <ansi_region>
+# agmsg_input_box_is_real_draft <marker> <ansi_region> [placeholder_style]
 # 0 (true) if <ansi_region> — as returned by agmsg_input_box_locate, styling
 # intact — carries any VISIBLE character outside a dim (SGR faint, code 2)
 # span once <marker> and Codex's own decorative Braille animation are both
 # removed first. 1 (false) otherwise: blank, or everything visible is dim
 # (Claude Code's candidate text, Codex's own placeholder — both measured
 # dim, live, 2026-09-21/22).
+#
+# [placeholder_style], when given, is a second span treated exactly like
+# dim: the SGR parameter string a type's own idle-box placeholder is drawn
+# with, when that type does not use code 2 for it. Antigravity's idle box
+# ("> " + "Auto mode: edits & safe commands auto-approved …") draws its
+# placeholder text in `ESC[38;5;8m` (256-color index 8, a dark gray), not
+# SGR 2 -- measured live, 2026-11-13, after the plain two-code check above
+# read that placeholder as a real draft and refused every idle herdr seat.
+# type.conf's input_placeholder_style= names this per type; every other
+# type passes "" here and gets byte-identical behavior to before this
+# existed.
 #
 # <marker> is removed by SUBSTRING match, not prefix: measured live on
 # Codex, the marker glyph itself can sit after leading style codes (bold +
@@ -350,11 +468,27 @@ _agmsg_input_box_raw_flat() {
 # slicing, so this is immune to the same ambient-locale multibyte trap
 # _agmsg_strip_decorative_braille's own comment documents.
 agmsg_input_box_is_real_draft() {
-  local marker="$1" region="$2" tail nobraille sentinel
+  local marker="$1" region="$2" placeholder_style="${3:-}" tail nobraille sentinel
   tail="${region/"$marker"/}"
   nobraille="$(_agmsg_strip_decorative_braille "$tail")"
+  # The placeholder-style rule(s) (when given) MUST run before the catch-all
+  # strip below, or that rule consumes the exact same escape first and
+  # there is nothing left for this one to match. A type may draw its own
+  # placeholder with more than one SGR code depending on terminal/capture
+  # path (e.g. herdr renders antigravity's placeholder as ESC[38;5;8m, but
+  # tmux's capture-pane -e renders the SAME 256-color index via the aixterm
+  # bright-fg shorthand, ESC[90m) -- so input_placeholder_style can list
+  # several space-separated SGR param lists, one -e rule per style.
+  local placeholder_rule=() style
+  for style in $placeholder_style; do
+    case "$style" in
+      *[!0-9\;]*) ;;   # not digits/semicolons only: not a usable SGR param list, ignore it rather than build a pattern from unexpected data
+      *) placeholder_rule+=(-e "s/${_AGMSG_ESC}\[${style}m/${_AGMSG_DIM_START}/g") ;;
+    esac
+  done
   sentinel="$(LC_ALL=C sed -E \
     -e "s/${_AGMSG_ESC}\[2m/${_AGMSG_DIM_START}/g" \
+    "${placeholder_rule[@]+"${placeholder_rule[@]}"}" \
     -e "s/${_AGMSG_ESC}\[(0|22)?m/${_AGMSG_DIM_END}/g" \
     -e "s/${_AGMSG_ESC}\[[0-9;]*m//g" \
     -e "s/${_AGMSG_NBSP}/ /g" \

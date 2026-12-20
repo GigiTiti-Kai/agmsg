@@ -19,7 +19,40 @@ set -euo pipefail
 #   - Running: ~/.agents/skills/<cmd>/scripts/join.sh <team> <name> <type> <project>
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-AGENTS_DIR="$HOME/.agents"
+# Relocates the command/skill destinations this installer writes outside
+# $SCRIPT_DIR: .agents/skills/<cmd> and its Windows/sqlite3/agy-tui helpers,
+# .claude/commands, and the Copilot/OpenCode/Hermes/Grok Build/Antigravity
+# skill directories (plus each one's own existence gate -- see each use
+# below). Unset, this is $HOME -- byte-for-byte the prior behavior for THOSE
+# destinations. scripts/ itself locates SKILL_DIR from its own path (see each
+# script's own SCRIPT_DIR), never from this. CLAUDE_CONFIG_DIR is deliberately
+# not consulted here: a live Claude Code seat can run with CLAUDE_CONFIG_DIR
+# pointed at a different profile than the one install.sh should write its
+# command file for, and this override is about relocating where install.sh
+# writes, not about matching a running seat's own profile. The Codex config
+# moves too while CODEX_HOME is unset (agmsg_codex_config_paths, #2059); an
+# explicit CODEX_HOME still wins. This does NOT move the install's
+# runtime state root (state-root.sh's agmsg_state_base, $AGMSG_HOME or
+# ~/.agmsg by default) -- that is a separate override with its own existing
+# env var, outside what this change touches.
+INSTALL_HOME="${AGMSG_INSTALL_HOME:-$HOME}"
+# How the messages below name a location under INSTALL_HOME: "~" when it is the
+# default (the text these messages always had), the real path once
+# AGMSG_INSTALL_HOME relocates it.
+INSTALL_HOME_SHOWN="${AGMSG_INSTALL_HOME:-~}"
+AGENTS_DIR="$INSTALL_HOME/.agents"
+# agmsg-launcher.sh's own default (~/.local/bin, or ~/bin on native Windows)
+# is $HOME-rooted directly, not $AGENTS_DIR -- it already has its own
+# override, AGMSG_BIN_DIR, so default THAT from INSTALL_HOME here rather than
+# teach the launcher lib about this variable. A caller's own AGMSG_BIN_DIR
+# (set before running this installer) always wins.
+if [ -z "${AGMSG_BIN_DIR:-}" ]; then
+  case "$(uname -s 2>/dev/null)" in
+    MINGW*|MSYS*|CYGWIN*) AGMSG_BIN_DIR="$INSTALL_HOME/bin" ;;
+    *)                    AGMSG_BIN_DIR="$INSTALL_HOME/.local/bin" ;;
+  esac
+  export AGMSG_BIN_DIR
+fi
 
 # Operation lock, install.db's meta row, and the completion manifest
 # (agmsgd beta) -- the same lock uninstall.sh takes, and the record both a
@@ -463,6 +496,21 @@ _agmsg_install_engine_stop_locked() {   # <skill_dir> <team>
 # A state that stays where Codex watches is shown where a person already looks
 # (agmsg status, doctor, the start of a session), not only in this run's output.
 # The record is cleared once the state has moved.
+# AGMSG_UPDATE_STEP names the step an update is in, from "Updating ..." to its
+# first progress line. When the script ends with a non-zero status while a step is
+# named, one line says which step and the status. This is an exit trap, so it
+# changes nothing about how or where the update ends: errexit, `exit 1` and every
+# return keep their own status, and nothing here is part of a condition.
+AGMSG_UPDATE_STEP=""
+agmsg_install_update_exit_note() {   # <exit status>
+  [ "$1" -ne 0 ] && [ "$1" -ne 130 ] && [ "$1" -ne 143 ] || return 0
+  [ -n "$AGMSG_UPDATE_STEP" ] || return 0
+  # Best effort: this runs in the EXIT trap under errexit, and a failed write (stderr
+  # closed, a full disk) must not end the trap before the cleanup that follows it or
+  # change the status the script is exiting with.
+  echo "  ! update stopped at: $AGMSG_UPDATE_STEP (exit status $1)" >&2 || true
+}
+
 agmsg_install_state_notice() {   # <skill_dir> <reason>
   AGMSG_DOWN_NOTICE_ROOT="$1" down_notice_set state degraded \
     "the state of '${1##*/}' is still in $1, a directory Codex watches (not moved: $2)" \
@@ -716,7 +764,7 @@ agmsg_reset_trash() {
   if [ -L "$dir" ]; then dir="$(readlink "$dir")"; fi
   rm -rf "$dir"
   agmsg_install_op_require || return 1
-  mkdir -p "$dir"
+  mkdir -p "$dir" || { echo "  ! could not recreate the trash directory $dir (mkdir rc=$?)" >&2; return 1; }
   agmsg_install_op_require
 }
 
@@ -728,6 +776,8 @@ agmsg_reset_trash() {
 # Requires (globals the caller must already have set): SCRIPT_DIR, SKILL_DIR,
 # INSTALLED_VERSION.
 agmsg_install_operation_exit() {
+  local rc=$?
+  agmsg_install_update_exit_note "$rc" || true
   if [ "${AGMSG_INSTALL_OP_ACTIVE:-false}" = true ]; then
     agmsg_install_op_unlock
     AGMSG_INSTALL_OP_ACTIVE=false
@@ -737,18 +787,24 @@ agmsg_install_operation_exit() {
 agmsg_install_write_recovery_helper() {
   local helper="$SKILL_DIR/run/install-op-recovery.sh" temp
   agmsg_install_op_require || return 1
-  temp="$(mktemp "$SKILL_DIR/run/.install-op-recovery.XXXXXX")" || return 1
+  temp="$(mktemp "$SKILL_DIR/run/.install-op-recovery.XXXXXX")" || {
+    echo "  ! recovery helper: mktemp failed in $SKILL_DIR/run (rc=$?)" >&2
+    return 1
+  }
   if ! cat "$SCRIPT_DIR/scripts/lib/codex-config.sh" "$SCRIPT_DIR/scripts/lib/sqlite-crlf.sh" "$SCRIPT_DIR/scripts/lib/sqlpath.sh" \
       "$SCRIPT_DIR/scripts/lib/sqlite-output.sh" "$SCRIPT_DIR/scripts/lib/install-op-lock.sh" "$SCRIPT_DIR/scripts/lib/state-root.sh" > "$temp"; then
+    echo "  ! recovery helper: could not assemble $temp from $SCRIPT_DIR/scripts/lib" >&2
     rm -f "$temp"
     return 1
   fi
   if ! chmod 600 "$temp"; then
+    echo "  ! recovery helper: chmod 600 failed on $temp" >&2
     rm -f "$temp"
     return 1
   fi
   agmsg_install_op_require || { rm -f "$temp"; return 1; }
   if ! mv -f "$temp" "$helper"; then
+    echo "  ! recovery helper: could not move $temp to $helper" >&2
     rm -f "$temp"
     return 1
   fi
@@ -793,7 +849,10 @@ agmsg_install_operation_begin() {
   fi
 
   AGMSG_INSTALL_OP_MARKER="$pending"
-  agmsg_install_op_pending_begin "$pending" install "$SKILL_DIR" "" "$operation_mode" || return 1
+  agmsg_install_op_pending_begin "$pending" install "$SKILL_DIR" "" "$operation_mode" || {
+    echo "  ! could not record the incomplete-operation marker: $pending" >&2
+    return 1
+  }
 
   if [ "${UPDATE_ONLY:-false}" = true ] && [ ! -f "$SKILL_DIR/.agmsg" ]; then
     echo "  ! the selected installation was removed before the update could acquire its lock" >&2
@@ -803,10 +862,14 @@ agmsg_install_operation_begin() {
   # Validate the prior generation before making any installation change. A
   # first install is generation 1 only when neither completion file exists.
   if ! AGMSG_INSTALL_GEN="$(agmsg_install_manifest_next_gen "$manifest")"; then
+    echo "  ! could not read the generation of the install manifest: $manifest" >&2
     return 1
   fi
   agmsg_install_op_require || return 1
-  AGMSG_INSTALL_ID="$(agmsg_install_db_ensure_meta "$install_db")" || return 1
+  AGMSG_INSTALL_ID="$(agmsg_install_db_ensure_meta "$install_db")" || {
+    echo "  ! could not read or create install.db's meta row: $install_db" >&2
+    return 1
+  }
   agmsg_install_op_require || return 1
   if [ -z "$AGMSG_INSTALL_ID" ]; then
     echo "  ! could not read or create install.db's meta row" >&2
@@ -1180,37 +1243,25 @@ install_windows_helpers() {
   fi
 }
 
-install_antigravity_tui_shim() {
-  local source target target_dir owner expected_owner tmp quoted_source
+# Antigravity counts as present when either of its CLI markers exists; the
+# config tree itself may not exist yet on a fresh CLI install.
+install_antigravity_present() {
+  [ -d "$INSTALL_HOME/.gemini/antigravity-cli" ] || [ -d "$INSTALL_HOME/.gemini/config" ]
+}
+
+# agmsg no longer places ~/.agents/bin/agy-tui. An update takes back the shim an
+# earlier release placed there. Only this install's own shim goes, judged by its
+# content: a symlink, another file, or another install's shim stays.
+remove_antigravity_tui_shim() {
+  local source target owner
   source="$1"
   target="$AGENTS_DIR/bin/agy-tui"
-  target_dir="$(dirname "$target")"
   owner="# agmsg-shim-owner: $source"
-  expected_owner=""
   agmsg_install_op_require || return 1
-  mkdir -p "$target_dir" 2>/dev/null || return 2
-  agmsg_install_op_require || return 1
-  if [ -e "$target" ] || [ -L "$target" ]; then
-    expected_owner="$(grep '^# agmsg-shim-owner: ' "$target" 2>/dev/null || true)"
-    if ! grep -q '^# agmsg Antigravity TUI launcher shim$' "$target" 2>/dev/null; then
-      return 0
-    fi
-    if [ "$expected_owner" != "$owner" ]; then
-      return 0
-    fi
-  fi
-  printf -v quoted_source '%q' "$source"
-  tmp="$(mktemp "$target_dir/.agy-tui.XXXXXX" 2>/dev/null)" || return 2
-  {
-    printf '%s\n' '#!/usr/bin/env bash'
-    printf '%s\n' 'set -euo pipefail'
-    printf '%s\n' '# agmsg Antigravity TUI launcher shim'
-    printf '%s\n' "$owner"
-    printf 'exec bash %s "$@"\n' "$quoted_source"
-  } 2>/dev/null > "$tmp" || { rm -f "$tmp"; return 2; }
-  chmod +x "$tmp" 2>/dev/null || { rm -f "$tmp"; return 2; }
-  agmsg_install_op_require || { rm -f "$tmp"; return 1; }
-  mv "$tmp" "$target" 2>/dev/null || { rm -f "$tmp"; return 2; }
+  [ -f "$target" ] && [ ! -L "$target" ] || return 0
+  grep -q '^# agmsg Antigravity TUI launcher shim$' "$target" 2>/dev/null || return 0
+  [ "$(grep '^# agmsg-shim-owner: ' "$target" 2>/dev/null || true)" = "$owner" ] || return 0
+  rm -f "$target" 2>/dev/null || true
   agmsg_install_op_require || return 1
 }
 
@@ -1220,16 +1271,14 @@ install_antigravity_skill() {
   # cross-vendor ~/.agents/skills tree. Treat either of the installed agy
   # markers as evidence that this destination is available; the config tree
   # itself may not exist yet on a fresh CLI install.
-  if [ ! -d "$HOME/.gemini/antigravity-cli" ] && [ ! -d "$HOME/.gemini/config" ]; then
-    return 0
-  fi
-  local skill_dir="$HOME/.gemini/config/skills/$CMD_NAME"
+  install_antigravity_present || return 0
+  local skill_dir="$INSTALL_HOME/.gemini/config/skills/$CMD_NAME"
   agmsg_install_op_require || return 1
   mkdir -p "$skill_dir" 2>/dev/null || return 2
   agmsg_install_op_require || return 1
   agmsg_render_skill antigravity "$CMD_NAME" "$skill_dir/SKILL.md" 2>/dev/null || return 2
   agmsg_install_op_require || return 1
-  echo "  + installed /$CMD_NAME skill to ~/.gemini/config/skills/"
+  echo "  + installed /$CMD_NAME skill to $INSTALL_HOME_SHOWN/.gemini/config/skills/"
 }
 
 # Run one Antigravity setup step. These steps only matter to someone who uses
@@ -1270,7 +1319,7 @@ while [[ $# -gt 0 ]]; do
       echo "  --recover <id>    Clear a verified incomplete operation, then continue this install"
       echo ""
       echo "After install, join a team per-project:"
-      echo "  ~/.agents/skills/<cmd>/scripts/join.sh <team> <name> <type> <project>"
+      echo "  $INSTALL_HOME_SHOWN/.agents/skills/<cmd>/scripts/join.sh <team> <name> <type> <project>"
       echo "  Or just run /<cmd> in Claude Code — it will prompt if not in a team."
       exit 0
       ;;
@@ -1329,7 +1378,7 @@ if [ "$UPDATE_ONLY" = true ]; then
   if [ -n "$CMD_NAME" ]; then
     SKILL_DIR="$AGENTS_DIR/skills/$CMD_NAME"
     if [ ! -f "$SKILL_DIR/.agmsg" ]; then
-      echo "  ! Not installed: ~/.agents/skills/$CMD_NAME. Run ./install.sh --cmd $CMD_NAME first." >&2
+      echo "  ! Not installed: $INSTALL_HOME_SHOWN/.agents/skills/$CMD_NAME. Run ./install.sh --cmd $CMD_NAME first." >&2
       exit 1
     fi
   else
@@ -1362,6 +1411,8 @@ if [ "$UPDATE_ONLY" = true ]; then
     exit 1
   fi
   echo "  Updating $SKILL_NAME..."
+  AGMSG_UPDATE_STEP="reading the install before the update ($SKILL_DIR)"
+  trap 'agmsg_install_operation_exit' EXIT
   INSTALLED_VERSION="$(agmsg_source_version)"
   # #963: a sync engine that is running when the write below starts either
   # survives on the code it already loaded (silent -- `remote.sh status` still
@@ -1376,6 +1427,7 @@ if [ "$UPDATE_ONLY" = true ]; then
   # since its pidfile already reads as stale by then.
   # A copy made with cp -R still links to the ORIGINAL's state: give it its own
   # (empty) parts before anything is read, locked or written through those links.
+  AGMSG_UPDATE_STEP="giving this install its own state ($SKILL_DIR)"
   agmsg_state_detach_foreign "$SKILL_DIR" || exit 1
   AGMSG_RUNNING_TEAMS=""
   if [ -x "$SKILL_DIR/scripts/remote.sh" ]; then
@@ -1395,14 +1447,60 @@ $_agmsg_running_team"
     done < <("$SKILL_DIR/scripts/remote.sh" status --json 2>/dev/null || true)
   fi
   unset _agmsg_status_line _agmsg_running_team
+  # 1.9.3 refused every age-v1 team on an internet http:// address, so its sync
+  # engine stopped on the first cycle and stayed down. This version accepts
+  # those addresses again (#1019), and nobody who was syncing should have to
+  # type anything to get it back: a connected age-v1 team whose engine is not
+  # running AND whose last fatal is exactly that refusal is started after the
+  # update. Any other stopped engine is left as its owner left it.
+  AGMSG_RESUME_TEAMS=""
+  if [ -x "$SKILL_DIR/scripts/remote.sh" ]; then
+    while IFS= read -r _agmsg_resume_team; do
+      [ -n "$_agmsg_resume_team" ] || continue
+      [ "$(python3 -c '
+import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        print((json.load(f).get("remote_binding") or {}).get("cipher_profile") or "")
+except Exception:
+    pass
+' "$SKILL_DIR/teams/$_agmsg_resume_team/config.json" 2>/dev/null)" = age-v1 ] || continue
+      # Read to the end, then match: `status | grep -q` would close the pipe at
+      # the first match, the status still writing after it would die of
+      # SIGPIPE, and under pipefail the pipeline would fail -- dropping the
+      # very team this is looking for (review).
+      _agmsg_resume_status="$("$SKILL_DIR/scripts/remote.sh" status "$_agmsg_resume_team" 2>/dev/null || true)"
+      case "$_agmsg_resume_status" in
+        *'last fatal: connected team endpoint is refused'*) ;;
+        *) continue ;;
+      esac
+      AGMSG_RESUME_TEAMS="$AGMSG_RESUME_TEAMS
+$_agmsg_resume_team"
+    done < <("$SKILL_DIR/scripts/remote.sh" status --json 2>/dev/null | python3 -c '
+import json, sys
+for line in sys.stdin:
+    try:
+        row = json.loads(line)
+    except Exception:
+        continue
+    if row.get("state") == "active" and row.get("engine_state") != "running":
+        print(row.get("local_team", ""))
+' 2>/dev/null || true)
+  fi
+  unset _agmsg_resume_team _agmsg_resume_status
   # The lock is taken first and held through the move: the lock database moves
   # with run/ by rename, so it is the same file at both paths and a second
   # install, update or uninstall waits (or refuses on the unfinished record)
   # instead of working on the old tree.
+  AGMSG_UPDATE_STEP="starting the install operation (lock, incomplete-operation record, install.db) in $SKILL_DIR"
   agmsg_install_operation_begin || exit 1
+  AGMSG_UPDATE_STEP="moving the state of $SKILL_DIR"
   agmsg_install_move_state "$SKILL_DIR" "$AGMSG_RUNNING_TEAMS"
+  AGMSG_UPDATE_STEP="stopping agmsgd before the update"
   agmsg_install_stop_daemon "$SKILL_DIR"
+  AGMSG_UPDATE_STEP="writing the recovery helper ($SKILL_DIR/run/install-op-recovery.sh)"
   agmsg_install_op_run_phase agmsg_install_write_recovery_helper || exit 1
+  AGMSG_UPDATE_STEP="detecting the agent type of $SKILL_DIR/SKILL.md"
   # Captured before the auto-detect below can fill AGENT_TYPE in for other
   # reasons: an EXPLICIT --agent-type is what #1449's rule below cares about,
   # not whatever AGENT_TYPE ends up holding once auto-detected too.
@@ -1445,18 +1543,24 @@ $_agmsg_running_team"
       ;;
   esac
   unset _agmsg_explicit_agent_type _agmsg_detected_type
+  AGMSG_UPDATE_STEP="rendering $SKILL_DIR/SKILL.md for $TPL_TYPE"
   agmsg_install_op_run_phase agmsg_render_skill "$TPL_TYPE" "$SKILL_NAME" "$SKILL_DIR/SKILL.md" || exit 1
   TRASH_DIR="$SKILL_DIR/.trash"
   AGMSG_TRASH_COUNT=0
+  AGMSG_UPDATE_STEP="resetting $TRASH_DIR"
   agmsg_install_op_run_phase agmsg_reset_trash "$TRASH_DIR" || exit 1
   # Recursive copy so nested helper dirs (scripts/lib/, scripts/drivers/types/)
   # ship without enumerating files. The agent-type manifests and per-type runtimes
   # live under scripts/drivers/types/ now, so this single copy carries them too.
   # Runs under the install operation lock. The completion manifest is written
   # only after the remaining install updates below are complete.
+  AGMSG_UPDATE_STEP="listing the built-in drivers of $SKILL_DIR"
   AGMSG_BUILTINS_BEFORE="$(agmsg_builtin_driver_names "$SKILL_DIR")"
+  AGMSG_UPDATE_STEP="copying scripts into $SKILL_DIR/scripts"
   agmsg_install_copy_scripts || exit 1
+  AGMSG_UPDATE_STEP="copying CHANGELOG.md to $SKILL_DIR/CHANGELOG.md"
   agmsg_install_op_run_phase cp "$SCRIPT_DIR/CHANGELOG.md" "$SKILL_DIR/CHANGELOG.md" || exit 1
+  AGMSG_UPDATE_STEP=""
   echo "  ~ $AGMSG_TRASH_COUNT file(s) backed up to .trash/ (cleared on next upgrade)"
   agmsg_plugin_shadow_warn "$SKILL_DIR" "$AGMSG_BUILTINS_BEFORE"
   # #1249: drivers/terminals/{herdr,plain,tmux}/SKILL.md used to name each
@@ -1486,7 +1590,7 @@ $_agmsg_running_team"
   agmsg_install_op_phase_end || exit 1
   # Refresh the Claude Code slash command file (was missed in earlier --update flows).
   agmsg_install_op_phase_begin || exit 1
-  CC_COMMANDS_DIR="$HOME/.claude/commands"
+  CC_COMMANDS_DIR="$INSTALL_HOME/.claude/commands"
   if [ -d "$CC_COMMANDS_DIR" ] && [ -f "$CC_COMMANDS_DIR/$SKILL_NAME.md" ]; then
     agmsg_render_skill claude-code "$SKILL_NAME" "$CC_COMMANDS_DIR/$SKILL_NAME.md" || exit 1
   fi
@@ -1495,30 +1599,30 @@ $_agmsg_running_team"
   # Codex-typed and would mis-identify the agent as codex when invoked from
   # Copilot). Same condition as the fresh-install path so users upgrading
   # from a pre-Copilot release via --update also gain the skill.
-  COPILOT_SKILL_DIR="$HOME/.copilot/skills/$SKILL_NAME"
-  if [ -d "$HOME/.copilot" ]; then
+  COPILOT_SKILL_DIR="$INSTALL_HOME/.copilot/skills/$SKILL_NAME"
+  if [ -d "$INSTALL_HOME/.copilot" ]; then
     mkdir -p "$COPILOT_SKILL_DIR" || exit 1
     agmsg_render_skill copilot "$SKILL_NAME" "$COPILOT_SKILL_DIR/SKILL.md" || exit 1
   fi
   # Refresh / install the OpenCode skill (same reasoning as Copilot above).
-  OPENCODE_SKILL_DIR="$HOME/.config/opencode/skills/$SKILL_NAME"
-  if [ -d "$HOME/.config/opencode" ]; then
+  OPENCODE_SKILL_DIR="$INSTALL_HOME/.config/opencode/skills/$SKILL_NAME"
+  if [ -d "$INSTALL_HOME/.config/opencode" ]; then
     mkdir -p "$OPENCODE_SKILL_DIR" || exit 1
     agmsg_render_skill opencode "$SKILL_NAME" "$OPENCODE_SKILL_DIR/SKILL.md" || exit 1
   fi
   # Refresh / install the Hermes Agent skill (same reasoning as Copilot above).
-  HERMES_SKILL_DIR="$HOME/.hermes/skills/$SKILL_NAME"
-  if [ -d "$HOME/.hermes" ]; then
+  HERMES_SKILL_DIR="$INSTALL_HOME/.hermes/skills/$SKILL_NAME"
+  if [ -d "$INSTALL_HOME/.hermes" ]; then
     mkdir -p "$HERMES_SKILL_DIR" || exit 1
     agmsg_render_skill hermes "$SKILL_NAME" "$HERMES_SKILL_DIR/SKILL.md" || exit 1
   fi
   # Refresh / install the Grok Build skill (same reasoning as Copilot above).
-  GROK_SKILL_DIR="$HOME/.grok/skills/$SKILL_NAME"
-  if [ -d "$HOME/.grok" ]; then
+  GROK_SKILL_DIR="$INSTALL_HOME/.grok/skills/$SKILL_NAME"
+  if [ -d "$INSTALL_HOME/.grok" ]; then
     mkdir -p "$GROK_SKILL_DIR" || exit 1
     agmsg_render_skill grok-build "$SKILL_NAME" "$GROK_SKILL_DIR/SKILL.md" || exit 1
   fi
-  install_antigravity_step "skill (~/.gemini/config/skills/)" install_antigravity_skill
+  install_antigravity_step "skill ($INSTALL_HOME_SHOWN/.gemini/config/skills/)" install_antigravity_skill
   agmsg_install_op_phase_end || exit 1
   agmsg_install_op_phase_begin || exit 1
   agmsg_install_optional_copy "$SCRIPT_DIR/openai.yaml" "$SKILL_DIR/agents/openai.yaml"
@@ -1596,7 +1700,7 @@ $_agmsg_running_team"
   # Extensionless entry points the *.sh glob does not reach.
   chmod +x "$SKILL_DIR/scripts/agmsg" "$SKILL_DIR/scripts/daemon/agmsgd" 2>/dev/null || true
   agmsg_install_optional_codex_chmod
-  install_antigravity_step "TUI launcher shim (~/.agents/bin/agy-tui)" install_antigravity_tui_shim "$SKILL_DIR/scripts/drivers/types/antigravity/agy-tui.sh"
+  install_antigravity_step "TUI launcher shim ($INSTALL_HOME_SHOWN/.agents/bin/agy-tui)" remove_antigravity_tui_shim "$SKILL_DIR/scripts/drivers/types/antigravity/agy-tui.sh"
   # Refresh the Codex monitor shim (~/.agents/bin/codex) if it's ours. --update
   # cp's the new codex-shim-install.sh but does not re-run it, so a shim from an
   # older install keeps its stale baked exec path after the
@@ -1639,7 +1743,7 @@ $_agmsg_running_team"
   agmsg_install_sync_codex_shim
   CODEX_SHIM_STATUS=""
   [ -x "$CODEX_SHIM" ] && CODEX_SHIM_STATUS="$(AGMSG_CODEX_SHIM_INSTALL_QUIET=1 "$CODEX_SHIM" status 2>/dev/null || true)"
-  if printf '%s' "$CODEX_SHIM_STATUS" | grep -q '^installed:'; then
+  if grep -q '^installed:' <<<"$CODEX_SHIM_STATUS"; then
     CODEX_SHIM_FORCE="${AGMSG_CODEX_SHIM_FORCE:-}"
     agmsg_install_refresh_codex_shim || exit 1
   fi
@@ -1693,6 +1797,17 @@ $_agmsg_running_team"
   else
     echo "  ~ no sync engine was running before this update; nothing to restart"
   fi
+  if [ -n "$AGMSG_RESUME_TEAMS" ]; then
+    while IFS= read -r _agmsg_team; do
+      [ -n "$_agmsg_team" ] || continue
+      echo "  ~ resuming the sync engine for '$_agmsg_team': the previous version stopped it for its http:// address, which an encrypted team may use"
+      if ! bash "$SKILL_DIR/scripts/remote.sh" sync start "$_agmsg_team"; then
+        echo "  ! could not start the sync engine for '$_agmsg_team'; run:" >&2
+        echo "      bash $SKILL_DIR/scripts/remote.sh sync start $_agmsg_team" >&2
+      fi
+    done <<< "$AGMSG_RESUME_TEAMS"
+    unset _agmsg_team
+  fi
   agmsg_install_restart_daemon "$SKILL_DIR"
   echo "  ✓ Update complete"
   echo ""
@@ -1723,7 +1838,7 @@ agmsg_install_operation_begin || exit 1
 agmsg_install_op_run_phase agmsg_install_write_recovery_helper || exit 1
 
 # --- Install skill ---
-echo "  Installing to ~/.agents/skills/$CMD_NAME/ ..."
+echo "  Installing to $INSTALL_HOME_SHOWN/.agents/skills/$CMD_NAME/ ..."
 agmsg_install_op_run_phase mkdir -p "$SKILL_DIR"/{scripts,types,db,agents} || exit 1
 
 # SKILL.md is composed from the shared root and the agent-specific overlay
@@ -1778,7 +1893,6 @@ chmod +x "$SKILL_DIR/scripts/"*.sh || exit 1
 # Extensionless entry points the *.sh glob does not reach.
 chmod +x "$SKILL_DIR/scripts/agmsg" "$SKILL_DIR/scripts/daemon/agmsgd" 2>/dev/null || true
 agmsg_install_optional_codex_chmod
-install_antigravity_step "TUI launcher shim (~/.agents/bin/agy-tui)" install_antigravity_tui_shim "$SKILL_DIR/scripts/drivers/types/antigravity/agy-tui.sh"
 # Re-point an existing Codex monitor shim at the new path on a reinstall over an
 # older layout (no-op when no agmsg shim is present). See the --update block
 # above. NOT forced (#553): unlike --update, a fresh install here gives no
@@ -1790,7 +1904,7 @@ CODEX_SHIM="$SKILL_DIR/scripts/drivers/types/codex/codex-shim-install.sh"
 agmsg_install_sync_codex_shim
 CODEX_SHIM_STATUS=""
 [ -x "$CODEX_SHIM" ] && CODEX_SHIM_STATUS="$(AGMSG_CODEX_SHIM_INSTALL_QUIET=1 "$CODEX_SHIM" status 2>/dev/null || true)"
-if printf '%s' "$CODEX_SHIM_STATUS" | grep -q '^installed:'; then
+if grep -q '^installed:' <<<"$CODEX_SHIM_STATUS"; then
   # Stdout suppressed (mirrors the --update block's success case above);
   # stderr is NOT, since codex-shim-install.sh's own refusal already names the
   # current owner and the exact consequence of forcing -- repeating a
@@ -1828,22 +1942,22 @@ fi
 
 # --- Install Claude Code global command ---
 agmsg_install_op_phase_begin || exit 1
-CC_COMMANDS_DIR="$HOME/.claude/commands"
-if [ -d "$HOME/.claude" ]; then
+CC_COMMANDS_DIR="$INSTALL_HOME/.claude/commands"
+if [ -d "$INSTALL_HOME/.claude" ]; then
   mkdir -p "$CC_COMMANDS_DIR" || exit 1
   agmsg_render_skill claude-code "$CMD_NAME" "$CC_COMMANDS_DIR/$CMD_NAME.md" || exit 1
-  echo "  + installed /$CMD_NAME command to ~/.claude/commands/"
+  echo "  + installed /$CMD_NAME command to $INSTALL_HOME_SHOWN/.claude/commands/"
 fi
 
 # --- Install Copilot CLI skill ---
 # Copilot loads SKILL.md from ~/.copilot/skills/<name>/. The shared
 # ~/.agents/skills/<name>/SKILL.md is Codex-typed (whoami ... codex) and
 # would mis-identify a Copilot session — keep the Copilot copy separate.
-COPILOT_SKILL_DIR="$HOME/.copilot/skills/$CMD_NAME"
-if [ -d "$HOME/.copilot" ]; then
+COPILOT_SKILL_DIR="$INSTALL_HOME/.copilot/skills/$CMD_NAME"
+if [ -d "$INSTALL_HOME/.copilot" ]; then
   mkdir -p "$COPILOT_SKILL_DIR" || exit 1
   agmsg_render_skill copilot "$CMD_NAME" "$COPILOT_SKILL_DIR/SKILL.md" || exit 1
-  echo "  + installed /$CMD_NAME skill to ~/.copilot/skills/"
+  echo "  + installed /$CMD_NAME skill to $INSTALL_HOME_SHOWN/.copilot/skills/"
 fi
 
 # --- Install OpenCode skill ---
@@ -1851,11 +1965,11 @@ fi
 # global config path. The shared ~/.agents/skills/<name>/SKILL.md is
 # Codex-typed and would mis-identify an OpenCode session — keep the OpenCode
 # copy separate, same pattern as Copilot.
-OPENCODE_SKILL_DIR="$HOME/.config/opencode/skills/$CMD_NAME"
-if [ -d "$HOME/.config/opencode" ]; then
+OPENCODE_SKILL_DIR="$INSTALL_HOME/.config/opencode/skills/$CMD_NAME"
+if [ -d "$INSTALL_HOME/.config/opencode" ]; then
   mkdir -p "$OPENCODE_SKILL_DIR" || exit 1
   agmsg_render_skill opencode "$CMD_NAME" "$OPENCODE_SKILL_DIR/SKILL.md" || exit 1
-  echo "  + installed \$$CMD_NAME skill to ~/.config/opencode/skills/"
+  echo "  + installed \$$CMD_NAME skill to $INSTALL_HOME_SHOWN/.config/opencode/skills/"
 fi
 
 # --- Install Hermes Agent skill ---
@@ -1863,11 +1977,11 @@ fi
 # the shared SQLite store stay in ~/.agents/skills/<name>/ so Hermes shares the
 # same message floor as the other agents. Hermes has no automatic delivery hook
 # (manual inbox checks only), but the skill itself installs the same way.
-HERMES_SKILL_DIR="$HOME/.hermes/skills/$CMD_NAME"
-if [ -d "$HOME/.hermes" ]; then
+HERMES_SKILL_DIR="$INSTALL_HOME/.hermes/skills/$CMD_NAME"
+if [ -d "$INSTALL_HOME/.hermes" ]; then
   mkdir -p "$HERMES_SKILL_DIR" || exit 1
   agmsg_render_skill hermes "$CMD_NAME" "$HERMES_SKILL_DIR/SKILL.md" || exit 1
-  echo "  + installed /$CMD_NAME skill to ~/.hermes/skills/"
+  echo "  + installed /$CMD_NAME skill to $INSTALL_HOME_SHOWN/.hermes/skills/"
 fi
 
 # --- Install Grok Build skill ---
@@ -1878,18 +1992,18 @@ fi
 # project-relative rule file, <project>/.grok/rules/agmsg.md, via
 # `delivery.sh set` per project (scripts/drivers/types/grok-build/type.conf's
 # hooks_file; see grok-build/_delivery.sh).
-GROK_SKILL_DIR="$HOME/.grok/skills/$CMD_NAME"
-if [ -d "$HOME/.grok" ]; then
+GROK_SKILL_DIR="$INSTALL_HOME/.grok/skills/$CMD_NAME"
+if [ -d "$INSTALL_HOME/.grok" ]; then
   mkdir -p "$GROK_SKILL_DIR" || exit 1
   agmsg_render_skill grok-build "$CMD_NAME" "$GROK_SKILL_DIR/SKILL.md" || exit 1
-  echo "  + installed /$CMD_NAME skill to ~/.grok/skills/"
+  echo "  + installed /$CMD_NAME skill to $INSTALL_HOME_SHOWN/.grok/skills/"
 fi
 
 # --- Install Antigravity skill ---
 # Antigravity (agy) reads global skills from ~/.gemini/config/skills/<name>/.
 # Its CLI may create ~/.gemini/antigravity-cli before the config directory, so
 # either path is a sufficient installation signal.
-install_antigravity_step "skill (~/.gemini/config/skills/)" install_antigravity_skill
+install_antigravity_step "skill ($INSTALL_HOME_SHOWN/.gemini/config/skills/)" install_antigravity_skill
 agmsg_install_op_phase_end || exit 1
 
 # Codex sandbox writable_roots are configured by configure_codex_sandbox() at
@@ -1903,7 +2017,7 @@ configure_codex_sandbox || exit 1
 agmsg_install_op_phase_end || exit 1
 agmsg_install_operation_finish || exit 1
 echo ""
-echo "  ✓ Installed to ~/.agents/skills/$CMD_NAME/ (version $INSTALLED_VERSION)"
+echo "  ✓ Installed to $INSTALL_HOME_SHOWN/.agents/skills/$CMD_NAME/ (version $INSTALLED_VERSION)"
 echo ""
 echo "  Next steps:"
 agmsg_install_restart_guidance

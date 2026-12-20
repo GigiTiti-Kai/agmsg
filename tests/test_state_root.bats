@@ -12,7 +12,9 @@ setup() {
   export REPO_ROOT="$(cd "$BATS_TEST_DIRNAME/.." && pwd)"
   export SK="$FAKE_HOME/.agents/skills/agmsg"
   export ST="$FAKE_HOME/.agmsg/agmsg"
+  unset AGMSG_INSTALL_HOME
   unset CODEX_HOME AGMSG_HOME AGMSG_STORAGE_PATH AGMSG_CONFIG AGMSG_STORAGE_DRIVER AGMSG_APP_BASE AGMSG_SPAWN_OPTIONS_FILE
+  agmsg_guard_real_state_begin
   export AGMSG_AGENT_PID=""
   # No systemd unit for any team, on any machine the suite runs on: a real
   # systemctl may be missing, answer or fail (no user bus) depending on the host.
@@ -22,6 +24,9 @@ setup() {
 }
 
 teardown() {
+  # A stub of kill/sleep/wait left in the test shell would also stop bats from ending its
+  # BATS_TEST_TIMEOUT watcher (this teardown does not go through teardown_test_env).
+  unset -f kill sleep wait 2>/dev/null || true
   # A test that pauses an update at the writer pid-publish gate or holds a lock
   # must never leave either behind when an assertion fails first: release the
   # gate, then end the background jobs the test started (tests/state_root_reap.bash:
@@ -31,6 +36,7 @@ teardown() {
   if [ -n "${LEGACY_GATE:-}" ]; then touch "$LEGACY_GATE.release" 2>/dev/null || true; fi
   bg_reap_all || reaped=1
   [ -n "${FAKE_HOME:-}" ] && [ -d "$FAKE_HOME" ] && command rm -rf "$FAKE_HOME"
+  agmsg_guard_real_state_end || reaped=1
   [ "$reaped" -eq 0 ]
 }
 
@@ -474,11 +480,20 @@ EOF
   [ ! -L "$SK/run" ]
   [ "$(ls -A "$SK")" = .install-op ]
   [ -f "$SK/.install-op/lock.db" ]
-  # the state root keeps only the old-layout lock file of the run/ it had
-  [ ! -e "$ST/db" ] && [ ! -e "$ST/teams" ] && [ ! -e "$ST/.owner" ]
-  [ "$(cd "$ST" && find . -mindepth 1 | sort | grep -vE 'install-op.lock.db|^\./run$' | wc -l | tr -d ' ')" -eq 0 ]
+  # with no old-layout lock in its run/, nothing of the state root is left,
+  # not even the empty run/ or the root directory itself (#2072)
+  [ ! -e "$ST" ]
   # the entries carry the resolved spelling (/private/var for /var on macOS)
   ! grep -q '/\.agmsg/agmsg' "$FAKE_HOME/.codex/config.toml"
+}
+
+@test "uninstall leaves the state's run/ and root in place while an old-layout lock database is still there (#2072)" {
+  inst
+  : > "$ST/run/install-op.lock.db"
+  run env HOME="$FAKE_HOME" bash "$SK/uninstall.sh" --yes
+  [ "$status" -eq 0 ]
+  [ -f "$ST/run/install-op.lock.db" ]
+  [ "$(cd "$ST" && find . -mindepth 1 | sort | tr '\n' ' ')" = "./run ./run/install-op.lock.db " ]
 }
 
 @test "uninstall reads the config by the same TOML rules: a writable_roots example in a multi-line string is kept, and an install then uninstall restores the file byte for byte" {

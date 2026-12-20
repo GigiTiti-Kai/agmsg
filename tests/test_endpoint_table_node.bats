@@ -43,12 +43,18 @@ endpoint_table_path() {
 
       // What continued sync actually calls. Everything but the endpoint is a
       // fixed, valid binding, so the only thing under test is the endpoint.
-      const accepts = (endpoint) => {
+      //
+      // Once as a plain binding and once as an age-v1 one. An age-v1 team may
+      // use any http:// address (#1019): its verdict is the "sealed" field
+      // of the row where that differs, and the plain verdict elsewhere -- a
+      // malformed endpoint is refused for every team.
+      const accepts = (endpoint, cipher) => {
         try {
           connectedBinding({
             name: "demo",
             remote_binding: {
               endpoint,
+              ...(cipher ? { cipher_profile: cipher } : {}),
               server_instance_id: "018f3f7e-0000-7000-8000-000000000000",
               remote_team_id: "018f3f7e-0000-7000-8000-000000000001",
               protocol_version: 1,
@@ -65,16 +71,19 @@ endpoint_table_path() {
 
       let checked = 0, disagreed = 0;
       for (const [i, line] of lines.entries()) {
-        const { endpoint, verdict } = JSON.parse(line);
-        if (verdict !== "allow" && verdict !== "deny") {
-          console.error(`${path}:${i + 1}: verdict must be allow or deny, got ${verdict}`);
+        const { endpoint, verdict, sealed = verdict } = JSON.parse(line);
+        if (![verdict, sealed].every((v) => v === "allow" || v === "deny")) {
+          console.error(`${path}:${i + 1}: verdict and sealed must be allow or deny`);
           process.exit(1);
         }
-        const got = accepts(endpoint) ? "allow" : "deny";
-        checked += 1;
-        if (got !== verdict) {
-          console.error(`connectedBinding: ${endpoint} -> ${got}, table says ${verdict}`);
-          disagreed += 1;
+        for (const cipher of [null, "age-v1"]) {
+          const got = accepts(endpoint, cipher) ? "allow" : "deny";
+          const want = cipher === "age-v1" ? sealed : verdict;
+          checked += 1;
+          if (got !== want) {
+            console.error(`connectedBinding(${cipher ?? "plain"}): ${endpoint} -> ${got}, table says ${want}`);
+            disagreed += 1;
+          }
         }
       }
       console.log(`checked=${checked} disagreed=${disagreed}`);
@@ -84,8 +93,9 @@ endpoint_table_path() {
   echo "$output"
   [ "$status" -eq 0 ]
   # A driver that read no rows exits 1 above, but assert the count here too:
-  # it also pins the number of specification rows this harness actually walked.
-  grep -qF "checked=$(grep -c . "$TABLE") disagreed=0" <<<"$output"
+  # it also pins the number of specification rows this harness actually walked,
+  # each once plain and once as age-v1.
+  grep -qF "checked=$(( $(grep -c . "$TABLE") * 2 )) disagreed=0" <<<"$output"
 }
 
 @test "endpoint table: the default resolves to the shipped fixture (#722)" {
