@@ -5,9 +5,9 @@ name: fork bats
 # The upstream `tests` workflow is disabled on this fork: one run is 26 jobs and
 # about 158 job-minutes (7 on macOS), and after 12 such runs in September 2026
 # GitHub stopped running workflows on the fork "due to the scale of GitHub
-# Actions usage" (found 2026-11-02). This runs only the bats files that touch
-# the plain terminal driver, which is where the fork's own patch lives, on one
-# Ubuntu runner. The file list is the same grep the dotfiles agmsg runbook uses.
+# Actions usage" (found 2026-11-02). This runs the plain terminal driver files
+# selected by the dotfiles agmsg runbook and the Codex pane-fill regression
+# for the fork's proven-TUI-pid fix, on one Ubuntu runner.
 on:
   push:
     branches: [main, 'integration/**']
@@ -38,10 +38,10 @@ jobs:
           npm install -g bats@1.13.0
           echo "$HOME/.npm-global/bin" >> "$GITHUB_PATH"
 
-      - name: Run the plain-driver bats files
+      - name: Run the plain-driver and Codex pane bats files
         run: |
           files="$(grep -l -E '_plain_parse_id|PLAIN_WITNESS|terminal_detect|_agmsg_emulator|plain/ops.sh' tests/*.bats)"
           test -n "$files"
           printf '%s\n' "$files"
           # shellcheck disable=SC2086 # one word per file name, none has spaces
-          bats $files
+          bats $files tests/test_codex_own_pane.bats

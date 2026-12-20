@@ -498,6 +498,8 @@ _minimal_herdr() {   # the labelling fake from test_self_name.bats
 state='$FAKE_HERDR_STATE'
 if [ "\$1" = agent ] && [ "\$2" = list ]; then
   printf '{"id":"1","result":{"type":"list","agents":[]}}\n'
+elif [ "\$1" = pane ] && [ "\$2" = process-info ]; then
+  printf '{"result":{"process_info":{"shell_pid":7}}}\n'
 elif [ "\$1" = agent ] && [ "\$2" = get ]; then
   # This fixture exercises naming marks with an initially unnamed agent.
   printf '{"result":{"agent":{"pane_id":"%s"}}}\n' "\$3"
@@ -566,6 +568,28 @@ _fill() {   # run the fill script the way agmsgd does: none of the seat's termin
   grep -Fq "herdr:$HERDR_SOCKET_PATH:w1:pC" "$(agmsg_spawn_path seatteam alice)"
   # the daemon starter's pane (the seat's inherited w1:p17) was never used
   refute grep -Fq 'w1:p17' "$(agmsg_spawn_path seatteam alice)"
+}
+
+@test "fill nested: the proven TUI pid records inner tmux and never names outer herdr" {
+  _thread t-aaa /work/a 600
+  _tui 91001 10:00 /work/a w1:pOUTER
+  _minimal_herdr
+  agmsg_install_fake_tmux
+  export FAKE_TMUX_PANE_PID=91001
+  printf '/v/bin/codex HERDR_ENV=1 HERDR_SOCKET_PATH=%s HERDR_PANE_ID=w1:pOUTER TMUX=/tmp/ts,5,0 TMUX_PANE=%%3 HOME=/h\n' \
+    "$HERDR_SOCKET_PATH" > "$PSDIR/env/91001"
+  _seat t-aaa
+  touch "$PSDIR/fail_chain"
+  _actas_record
+  rm -f "$PSDIR/fail_chain"
+  export AGMSG_COP_TUI_PID=99999
+  : > "$ARGV_LOG"
+  _fill "$SKILL_DIR/run/codex-pane-request.t-aaa"
+  [ "$status" -eq 0 ]
+  source "$SKILL_DIR/scripts/lib/actas-lock.sh"
+  grep -Fq 'tmux:/tmp/ts:%3' "$(agmsg_spawn_path seatteam alice)"
+  refute grep -Eq 'herdr \[(agent|pane)\] \[rename\]' "$ARGV_LOG"
+  refute test -e "$SKILL_DIR/run/codex-pane-request.t-aaa"
 }
 
 @test "fill: a request for a thread the seat has left is dropped, nothing is recorded" {

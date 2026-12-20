@@ -100,10 +100,10 @@ esac
 # The proven TUI's terminal variables replace agmsgd's own. CODEX_THREAD_ID stays
 # unset so the naming path takes this environment as the seat's (it has just
 # been proven to be), instead of resolving the thread again.
-unset TMUX TMUX_PANE HERDR_ENV HERDR_SOCKET_PATH HERDR_PANE_ID CODEX_THREAD_ID CODEX_SANDBOX
+unset TMUX TMUX_PANE HERDR_ENV HERDR_SOCKET_PATH HERDR_PANE_ID CODEX_THREAD_ID CODEX_SANDBOX AGMSG_COP_TUI_PID
 while IFS= read -r line; do
   case "$line" in
-    HERDR_ENV=*|HERDR_SOCKET_PATH=*|HERDR_PANE_ID=*|TMUX=*|TMUX_PANE=*) export "${line?}" ;;
+    HERDR_ENV=*|HERDR_SOCKET_PATH=*|HERDR_PANE_ID=*|TMUX=*|TMUX_PANE=*|AGMSG_COP_TUI_PID=*) export "${line?}" ;;
   esac
 done <<EOF
 ${answer#env$'\n'}
