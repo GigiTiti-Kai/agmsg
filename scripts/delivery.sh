@@ -803,8 +803,13 @@ do_set() {
   # Two-stage validation. First: is this even a real mode? The four mode names
   # are engine vocabulary (not type-specific), so a typo is caught here with a
   # generic message before any per-type logic.
-  case "$MODE" in monitor|turn|both|off) ;; *)
-    echo "Unknown mode: $MODE (use monitor|turn|both|off)" >&2; exit 1 ;;
+  # agmsgd: grok-build's own mode, delivered by the daemon's grok-queue
+  # channel over ACP rather than any in-agent rule/hook self-check -- added
+  # to this engine-level vocabulary alongside the other four so a type can
+  # list it in delivery_modes=; the per-type gate just below still rejects
+  # it for every type that does not.
+  case "$MODE" in monitor|turn|both|agmsgd|off) ;; *)
+    echo "Unknown mode: $MODE (use monitor|turn|both|agmsgd|off)" >&2; exit 1 ;;
   esac
   # Second: does THIS type accept the mode? A type declares the modes its CLI
   # accepts via the delivery_modes= manifest key (e.g. codex omits 'both' — the
@@ -908,33 +913,58 @@ print_terminal_status() {
   [ "$errf" = /dev/null ] || rm -f "$errf"
 }
 
-# 0 when this project's delivery is agmsgd: agmsgd is on for the install and
-# this project either recorded the agmsgd choice or has no recorded choice.
-# That is the case the session hooks treat as agmsgd (they go back to the
-# Monitor when agmsgd is off, so status reports the hooks' mode then, plus a
-# note when the project chose agmsgd). Reads install.db and
-# run/delivery-choice directly, so the mode needs no Node. Sets
-# STATUS_AGMSGD_NOTE to what to say.
+# 0 when this (type, project)'s delivery mode is agmsgd, by
+# agmsg_type_mode_is_agmsgd (daemon-state.sh) alone -- the single source
+# of truth for every type (2026-11-20 decision), shared verbatim with
+# watch.sh so the two can never disagree about whether agmsgd is the
+# mode. A type's own rule-file/hooks-file marker (antigravity's monitor
+# marker, grok-build's and codex's own hooks-presence checks) is NOT
+# consulted here, and no type's own agmsg_delivery_status plug
+# independently claims "mode: agmsgd" either -- this is the only place
+# that decides it.
+#
+# Whether agmsgd is actually running, and whether this project's seats
+# have a confirmed destination, are surfaced as a SEPARATE diagnostic
+# note (STATUS_AGMSGD_NOTE) -- they never flip the mode itself (review,
+# 2026-11-20: a status that reported "mode: monitor" for a project that
+# had explicitly chosen agmsgd, merely because agmsgd was off, disagreed
+# with watch.sh, which stops on the SAME explicit choice regardless of
+# daemon health).
 _status_project_on_agmsgd() {   # <type> <project>
-  local chosen AGMSGD_DESIRED AGMSGD_HEALTH AGMSGD_REASON
+  local AGMSGD_DESIRED AGMSGD_HEALTH AGMSGD_REASON
   STATUS_AGMSGD_NOTE=""
   # shellcheck disable=SC1091
   . "$SCRIPT_DIR/lib/daemon-state.sh"
-  chosen="$(agmsg_delivery_choice_get "$1" "$2")"
+  agmsg_type_mode_is_agmsgd "$1" "$2" || return 1
   agmsg_daemon_read_state
   if [ "${AGMSGD_DESIRED:-}" != on ]; then
-    [ "$chosen" != agmsgd ] || STATUS_AGMSGD_NOTE="this project chose agmsgd, but agmsgd is turned off, so sessions use the delivery above; turn it on with: agmsg delivery agmsgd"
-    return 1
+    STATUS_AGMSGD_NOTE="agmsgd is turned off; turn it on with: agmsg delivery agmsgd"
+  elif [ "${AGMSGD_HEALTH:-}" != ready ]; then
+    STATUS_AGMSGD_NOTE="agmsgd is not confirmed running (${AGMSGD_REASON:-unknown}); start it with: agmsg daemon start"
+  else
+    STATUS_AGMSGD_NOTE="agmsgd delivers directly to this project's seats that have a recorded destination; no Monitor is started"
   fi
-  if [ "$chosen" = agmsgd ] || [ -z "$chosen" ]; then
-    if [ "${AGMSGD_HEALTH:-}" = ready ]; then
-      STATUS_AGMSGD_NOTE="agmsgd delivers to this project directly; no Monitor is started"
-    else
-      STATUS_AGMSGD_NOTE="this project receives through agmsgd, which is not confirmed running (${AGMSGD_REASON:-unknown}); no Monitor is started"
-    fi
-    return 0
-  fi
-  return 1
+  return 0
+}
+
+# What agmsgd can actually do for each Claude Code seat of this project (#2095),
+# read from the seat's own record (lib/seat-destination.sh), never from the
+# project's mode alone. Also says when the SessionStart hook that records a
+# session's destination at start, resume and compact is missing.
+_status_claude_code_destinations() {   # <project> <hooks status output>
+  local project="$1" hooks_out="$2" team agent state
+  case "$(printf '%s\n' "$hooks_out" | head -1)" in
+    "mode: off"*)
+      echo "note: this project has no SessionStart hook, so a session that starts, resumes or compacts here does not record where agmsgd can reach it; install it with: agmsg delivery agmsgd"
+      ;;
+  esac
+  # shellcheck disable=SC1091
+  . "$SCRIPT_DIR/lib/seat-destination.sh" 2>/dev/null || return 0
+  while IFS=$'\t' read -r team agent; do
+    [ -n "$team" ] && [ -n "$agent" ] || continue
+    state="$(agmsg_seat_destination_state "$team" "$agent")"
+    printf 'seat %s@%s: %s\n' "$agent" "$team" "$(agmsg_seat_destination_describe "$state" "$agent")"
+  done < <(bash "$SCRIPT_DIR/identities.sh" "$project" claude-code 2>/dev/null || true)
 }
 
 do_status() {
@@ -950,13 +980,16 @@ do_status() {
   # (agmsg_delivery_status); default is JSON event-hooks, rule-file types override.
   if [ -n "$TYPE" ] && [ -n "$PROJECT" ]; then
     agmsg_delivery_load_plug "$TYPE"
-    if [ "$TYPE" = claude-code ] && _status_project_on_agmsgd "$TYPE" "$PROJECT"; then
+    if _status_project_on_agmsgd "$TYPE" "$PROJECT"; then
       # The hooks file can still hold Monitor hooks from before the project
       # went to agmsgd; reporting them as the mode made a session start a Monitor.
       local hooks_out
       hooks_out="$(agmsg_delivery_status "$TYPE" "$PROJECT")"
       printf 'mode: agmsgd (%s)\n' "$STATUS_AGMSGD_NOTE"
       printf '%s\n' "$hooks_out" | sed '1{/^mode: /d;}'
+      if [ "$TYPE" = claude-code ]; then
+        _status_claude_code_destinations "$PROJECT" "$hooks_out"
+      fi
     else
       agmsg_delivery_status "$TYPE" "$PROJECT"
       [ -z "${STATUS_AGMSGD_NOTE:-}" ] || echo "note: $STATUS_AGMSGD_NOTE"

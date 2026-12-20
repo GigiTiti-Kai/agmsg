@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Pre-flight claim used by the `actas` skill-command flow.
 #
-# Usage: actas-claim.sh <project> <type> <name> <session_id>
+# Usage: actas-claim.sh <project> <type> <name> <session_id> [--no-takeover]
 #
 # Looks up which team(s) <name> is registered in for (project, type) and
 # attempts to claim the actas exclusivity lock for each matching (team, name)
@@ -27,6 +27,16 @@ PROJECT="${1:?Usage: actas-claim.sh <project> <type> <name> <session_id>}"
 TYPE="${2:?Missing type}"
 NAME="${3:?Missing name}"
 SESSION_ID="${4:?Missing session_id}"
+# --no-takeover: a held seat is reported (status=held), never taken over, even on
+# a terminal whose manifest allows actas takeover. The self-repair in
+# lib/self-name.sh passes it: it runs on any action, so it must never move a seat
+# away from another live session (#2095).
+NO_TAKEOVER=0
+case "${5:-}" in
+  "") ;;
+  --no-takeover) NO_TAKEOVER=1 ;;
+  *) echo "Usage: actas-claim.sh <project> <type> <name> <session_id> [--no-takeover]" >&2; exit 2 ;;
+esac
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SKILL_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"  # actas-lock.sh requires SKILL_DIR
@@ -98,6 +108,39 @@ while IFS= read -r team; do
         claimed="${claimed:+$claimed$'\n'}$team"
         continue
       fi
+      # A desktop app conversation has no pane and the old chat usually stays
+      # open, so a NEW chat for the role takes it over (decided 2026-11-23);
+      # the old chat simply stops being the owner. Decided per terminal driver
+      # by its manifest (actas_takeover=1), so terminal seats keep the refusal.
+      if declare -F agmsg_terminal_resolve_placement >/dev/null 2>&1; then
+        _tk_term="$(agmsg_terminal_resolve_placement "$SESSION_ID" 2>/dev/null || true)"
+        if [ "$NO_TAKEOVER" = 0 ] && [ -n "$_tk_term" ] && [ "$(agmsg_terminal_get "$_tk_term" actas_takeover 0)" = 1 ]; then
+          handoff=$(actas_lock_takeover "$team" "$NAME" "$SESSION_ID" 2>/dev/null || true)
+          if [ "$handoff" = "ok" ]; then
+            claimed="${claimed:+$claimed$'\n'}$team"
+            continue
+          fi
+          # A driver that takes over must not report "the old chat holds it" when
+          # the takeover itself failed: say why, as an unverified claim, so the
+          # cause (a write, a rename, the reclaim mutex) is visible. Partial
+          # claims are still rolled back first.
+          case "$handoff" in
+            held:*) : ;;   # the ordinary claim itself found another holder
+            *)
+              case "$handoff" in
+                unknown:*) _why="${handoff#unknown:}" ;;
+                *)         _why="takeover_unrecognized" ;;
+              esac
+              while IFS= read -r c_team; do
+                [ -z "$c_team" ] && continue
+                actas_lock_release "$c_team" "$NAME" "$SESSION_ID" 2>/dev/null || true
+              done <<< "$claimed"
+              printf 'status=unverified team=%s reason=%s\n' "$team" "$_why"
+              exit 1
+              ;;
+          esac
+        fi
+      fi
       # Roll back any partial claims so the user can retry cleanly.
       while IFS= read -r c_team; do
         [ -z "$c_team" ] && continue
@@ -154,62 +197,15 @@ NATIVE_MONITOR_REASON=""
 NATIVE_AGMSGD_STATE=""
 NATIVE_AGMSGD_REASON=""
 if [ "$TYPE" = claude-code ] && [ -n "${SKILL_DIR:-}" ] \
-   && [ -r "$SKILL_DIR/scripts/lib/daemon-state.sh" ]; then
-  # shellcheck source=scripts/lib/daemon-state.sh
-  . "$SKILL_DIR/scripts/lib/daemon-state.sh"
-  command -v _agmsg_detect_platform >/dev/null 2>&1 || . "$SKILL_DIR/scripts/lib/compat.sh"
-  _agmsg_detect_platform
-  agmsg_daemon_read_state
-  # A project that chose something other than agmsgd keeps the Monitor path.
-  agmsg_daemon_apply_project_choice claude-code "$PROJECT_PHYS"
-  # A restart may still be publishing readiness. Recheck once, never wait
-  # indefinitely and never override an explicit project opt-out.
-  if [ "${AGMSGD_DESIRED:-}" = on ] && [ "${AGMSGD_HEALTH:-}" != ready ]; then
-    sleep 0.2
-    agmsg_daemon_read_state
-    agmsg_daemon_apply_project_choice claude-code "$PROJECT_PHYS"
-  fi
-  _native_health="${AGMSGD_HEALTH:-unknown}"
-  case "$_native_health" in *[!a-z_]*|'') _native_health=unknown ;; esac
-  if [ "${AGMSGD_DESIRED:-}" != on ]; then
-    # agmsgd turned off (even while the owner is still shutting down), or this
-    # project chose another mode: the project's own mode decides (the skill reads
-    # delivery.sh status), whatever the daemon's health.
-    if [ "${AGMSGD_HEALTH:-}" = ready ]; then
-      NATIVE_MONITOR_REASON=agmsgd_not_enabled
-    else
-      NATIVE_MONITOR_REASON="agmsgd_not_ready_$_native_health"
-    fi
-  elif ! _native_target="$(agmsg_claude_code_native_target 2>/dev/null)"; then
-    NATIVE_AGMSGD_STATE=blocked
-    NATIVE_AGMSGD_REASON=messaging_destination_unusable
-  elif ! agmsg_claude_code_native_storage_ready; then
-    NATIVE_AGMSGD_STATE=blocked
-    NATIVE_AGMSGD_REASON=native_storage_not_ready
-  fi
-  if [ -n "$NATIVE_MONITOR_REASON" ] || [ -n "$NATIVE_AGMSGD_REASON" ]; then
-    while IFS= read -r team; do
-      [ -z "$team" ] && continue
-      agmsg_role_session_mark_messaging_blocked "$team" "$NAME" "${NATIVE_MONITOR_REASON:-$NATIVE_AGMSGD_REASON}" "$BARE_SID" || true
-    done <<< "$TEAMS"
-  else
-    # agmsgd is on and this session has a usable destination. Record it whether
-    # or not agmsgd is running: a stopped agmsgd delivers to it as soon as it
-    # starts, with no restart.
-    NATIVE_DELIVERY=1
-    while IFS= read -r team; do
-      [ -z "$team" ] && continue
-      agmsg_role_session_publish_messaging "$team" "$NAME" "${_native_target%%$'\t'*}" "${_native_target#*$'\t'}" "$BARE_SID" "${CLAUDE_CODE_MESSAGING_TOKEN:-}" || NATIVE_DELIVERY=0
-    done <<< "$TEAMS"
-    if [ "$NATIVE_DELIVERY" -eq 0 ]; then
-      NATIVE_AGMSGD_STATE=blocked
-      NATIVE_AGMSGD_REASON=delivery_record_did_not_take
-    elif [ "${AGMSGD_HEALTH:-}" != ready ]; then
-      NATIVE_DELIVERY=0
-      NATIVE_AGMSGD_STATE=stopped
-      NATIVE_AGMSGD_REASON="agmsgd_not_ready_$_native_health"
-    fi
-  fi
+   && [ -r "$SKILL_DIR/scripts/lib/seat-destination.sh" ]; then
+  # The one writer of the seat's destination (#2095); SessionStart calls it too.
+  # shellcheck source=scripts/lib/seat-destination.sh
+  . "$SKILL_DIR/scripts/lib/seat-destination.sh"
+  agmsg_seat_destination_publish "$TEAMS" "$NAME" "$BARE_SID" "$PROJECT_PHYS"
+  NATIVE_DELIVERY="${SEAT_DEST_NATIVE:-}"
+  NATIVE_MONITOR_REASON="${SEAT_DEST_MONITOR_REASON:-}"
+  NATIVE_AGMSGD_STATE="${SEAT_DEST_AGMSGD_STATE:-}"
+  NATIVE_AGMSGD_REASON="${SEAT_DEST_AGMSGD_REASON:-}"
 fi
 
 # A monitored Codex seat's dispatcher reads its role pair from the seat request
@@ -284,10 +280,29 @@ fi
 # gets its own record, because that pair is what peek/poke resolve by. The
 # VISIBLE pane name is whichever team comes last — panes have one name and a role
 # in two teams is one pane. Stable, since the order is $TEAMS'.
+# A refusal or a pane that could not be identified comes back as one
+# `placement=unrecorded` line (lib/placement-report.sh), printed after the
+# status line; the claim itself is unaffected.
+#
+# Takeover: an actas typed in a pane takes that pane over -- the seat acting now
+# is the one sitting in it, so any older record for the pane is replaced
+# (placement=replaced), not obeyed. The pane is resolved from this process's own
+# terminal environment (HERDR_PANE_ID, TMUX_PANE, or the terminal's own lookup
+# by this session), so `replace_claim`. A Codex seat is the exception: its
+# commands can run under a shared app-server whose environment is another
+# pane's (#1736), so it keeps `replace_claim_session` -- the replacement waits
+# for the terminal to show this session in the pane -- and codex-record-session.sh
+# proves its own pane separately.
+PLACEMENT_REPLACE=replace_claim
+[ "$TYPE" != codex ] || PLACEMENT_REPLACE=replace_claim_session
+PLACEMENT_LINES=""
 if declare -F agmsg_terminal_name_self_safe >/dev/null 2>&1; then
+  # shellcheck disable=SC1091
+  . "$SCRIPT_DIR/lib/placement-report.sh" 2>/dev/null || true
   while IFS= read -r team; do
     [ -z "$team" ] && continue
-    agmsg_terminal_name_self_safe "$BARE_SID" "$team" "$NAME" "$PROJECT_PHYS" "$TYPE" record retire_previous "$SESSION_ID" || true
+    _pl="$(agmsg_placement_report "$BARE_SID" "$team" "$NAME" "$PROJECT_PHYS" "$TYPE" record retire_previous "$SESSION_ID" "$PLACEMENT_REPLACE")" || true
+    [ -z "$_pl" ] || PLACEMENT_LINES="${PLACEMENT_LINES:+$PLACEMENT_LINES$'\n'}$_pl"
   done <<< "$TEAMS"
 fi
 
@@ -336,6 +351,7 @@ while IFS= read -r team; do
   printf ' team=%s' "$team"
 done <<< "$TEAMS"
 printf '\n'
+[ -z "$PLACEMENT_LINES" ] || printf '%s\n' "$PLACEMENT_LINES"
 if [ "$NATIVE_DELIVERY" -eq 1 ]; then
   echo "delivery=native"
 elif [ -n "$NATIVE_AGMSGD_REASON" ]; then

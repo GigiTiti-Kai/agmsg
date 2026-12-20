@@ -19,6 +19,11 @@ setup() {
   # Same for the storage and config overrides: an ambient one would send the
   # installer's database init to a real store instead of FAKE_HOME.
   unset AGMSG_STORAGE_PATH AGMSG_CONFIG AGMSG_STORAGE_DRIVER AGMSG_APP_BASE AGMSG_SPAWN_OPTIONS_FILE
+  # The state of an install lives under $AGMSG_HOME (default $HOME/.agmsg): an ambient
+  # AGMSG_HOME would link this fixture to the real state, and AGMSG_INSTALL_HOME moves only
+  # the install location. Tests that need either set it for one command.
+  unset AGMSG_HOME AGMSG_INSTALL_HOME
+  agmsg_guard_real_state_begin
   # Pin bare instance-id keying (#93) so the watcher self-clean smoke test keys
   # its pidfile on the raw session_id it passes — deterministic in CI and when
   # the suite runs under an agent process.
@@ -87,6 +92,9 @@ _agmsg_kill_confirmed() {
 }
 
 teardown() {
+  # A stub of kill/sleep/wait left in the test shell would also stop bats from ending its
+  # BATS_TEST_TIMEOUT watcher (this teardown does not go through teardown_test_env).
+  unset -f kill sleep wait 2>/dev/null || true
   local pid expect cmd rc=0
   while IFS=$'\t' read -r pid expect; do
     [ -n "$pid" ] || continue
@@ -106,6 +114,7 @@ teardown() {
     esac
   done <<< "$WATCHED_PIDS"
   rm -rf "$FAKE_HOME"
+  agmsg_guard_real_state_end || rc=1
   return "$rc"
 }
 
@@ -199,60 +208,6 @@ _restore_install() {   # [--marker <dir>] [install.sh args...]; default args: --
   [[ "$output" =~ "hello from install" ]]
 }
 
-@test "install: a fresh install places the Antigravity TUI shim but prints no line about it (#1815)" {
-  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
-  [ "$status" -eq 0 ]
-  refute grep -qF "Antigravity TUI shim" <(printf '%s' "$output")
-  [ -f "$FAKE_HOME/.agents/bin/agy-tui" ]
-}
-
-@test "install: --update refreshes an owned Antigravity TUI shim but prints no line about it (#1815)" {
-  _restore_install
-  local shim="$FAKE_HOME/.agents/bin/agy-tui"
-  local before; before="$(cat "$shim")"
-
-  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
-  [ "$status" -eq 0 ]
-  refute grep -qF "Antigravity TUI shim" <(printf '%s' "$output")
-  local after; after="$(cat "$shim")"
-  [ "$before" = "$after" ]
-}
-
-# The Antigravity steps are run as extracted functions with their own
-# AGENTS_DIR, so no test here has to point HOME at anything. `mv` is wrapped to
-# fail only for the Antigravity shim.
-_agy_step_harness() {   # <what> <function> [args...]; prints "after" when the run goes on
-  local dir="$BATS_TEST_TMPDIR/failing-mv" fn
-  mkdir -p "$dir"
-  printf '%s\n' '#!/bin/sh' \
-    'for last; do :; done' \
-    'case "$last" in */agy-tui) exit 1 ;; esac' \
-    'exec /bin/mv "$@"' > "$dir/mv"
-  chmod +x "$dir/mv"
-  fn="$(sed -n '/^install_antigravity_tui_shim() {/,/^}/p;/^install_antigravity_step() {/,/^}/p' "$REPO_ROOT/install.sh")"
-  PATH="$dir:$PATH" AGENTS_DIR="$BATS_TEST_TMPDIR/agents" FN="$fn" \
-    bash -c 'agmsg_install_op_require() { return "${LOCK_RC:-0}"; }; eval "$FN"; install_antigravity_step "$@"; echo after' _ "$@"
-}
-
-@test "install: a failing Antigravity shim step warns once and the run goes on" {
-  run _agy_step_harness "TUI launcher shim (~/.agents/bin/agy-tui)" install_antigravity_tui_shim "$BATS_TEST_TMPDIR/agy-tui.sh"
-  [ "$status" -eq 0 ]
-  [ "$(grep -c 'could not install the Antigravity' <<<"$output")" -eq 1 ]
-  grep -qF "could not install the Antigravity TUI launcher shim" <<<"$output"
-  grep -qF "installs that do not use Antigravity are unaffected" <<<"$output"
-  [ "${lines[${#lines[@]}-1]}" = after ]
-  [ ! -e "$BATS_TEST_TMPDIR/agents/bin/agy-tui" ]
-  # No half-written temp file is left in the shim directory.
-  [ -z "$(ls -A "$BATS_TEST_TMPDIR/agents/bin" | grep '^\.agy-tui\.' || true)" ]
-}
-
-@test "install: a lost install lock still stops the run instead of warning" {
-  LOCK_RC=1 run _agy_step_harness "TUI launcher shim (~/.agents/bin/agy-tui)" install_antigravity_tui_shim "$BATS_TEST_TMPDIR/agy-tui.sh"
-  [ "$status" -eq 1 ]
-  refute grep -qF "after" <(printf '%s' "$output")
-  refute grep -qF "could not install the Antigravity" <(printf '%s' "$output")
-}
-
 # FAKE_HOME is the throwaway mktemp -d from setup(). Refuse to remove anything
 # unless it is non-empty, a real directory, and under the temp root, so a
 # mis-set variable can never aim the rm below at a real home.
@@ -264,50 +219,83 @@ _fake_home_is_scratch() {
   return 0
 }
 
-# A `mv` that fails only for the Antigravity shim, so the Codex shim next to it
-# in ~/.agents/bin is written normally.
-_agy_failing_mv_fixture() {
-  local dir="$BATS_TEST_TMPDIR/failing-mv"
-  mkdir -p "$dir"
-  printf '%s\n' '#!/bin/sh' \
-    'for last; do :; done' \
-    'case "$last" in */agy-tui) exit 1 ;; esac' \
-    'exec /bin/mv "$@"' > "$dir/mv"
-  chmod +x "$dir/mv"
-  printf '%s\n' "$dir"
+# agmsg no longer places ~/.agents/bin/agy-tui; an update only takes back the one
+# an earlier release placed. _plant_own_shim writes what that release wrote.
+_with_antigravity() {
+  mkdir -p "$FAKE_HOME/.gemini/antigravity-cli"
 }
 
-@test "install: a failing Antigravity shim step warns once and the install finishes" {
-  local fake_bin; fake_bin="$(_agy_failing_mv_fixture)"
-  run env HOME="$FAKE_HOME" PATH="$fake_bin:$PATH" bash "$REPO_ROOT/install.sh" --cmd agmsg
+_plant_own_shim() {
+  local shim="$FAKE_HOME/.agents/bin/agy-tui"
+  mkdir -p "$FAKE_HOME/.agents/bin"
+  printf '%s\n' '#!/usr/bin/env bash' 'set -euo pipefail' \
+    '# agmsg Antigravity TUI launcher shim' \
+    "# agmsg-shim-owner: $SK/scripts/drivers/types/antigravity/agy-tui.sh" \
+    "exec bash $SK/scripts/drivers/types/antigravity/agy-tui.sh \"\$@\"" > "$shim"
+  chmod +x "$shim"
+}
+
+@test "install: a fresh install places no Antigravity TUI shim, with or without Antigravity, and prints nothing about it" {
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
   [ "$status" -eq 0 ]
-  [ "$(grep -c 'could not install the Antigravity' <<<"$output")" -eq 1 ]
-  grep -qF "could not install the Antigravity TUI launcher shim" <<<"$output"
-  grep -qF "installs that do not use Antigravity are unaffected" <<<"$output"
-  grep -qF "Docs: https://agmsg.cc/" <<<"$output"
-  [ -f "$SK/SKILL.md" ]
+  refute grep -qiE "agy-tui|TUI (launcher )?shim" <(printf '%s' "$output")
   [ ! -e "$FAKE_HOME/.agents/bin/agy-tui" ]
-  # No half-written temp file is left in the shim directory.
-  [ -z "$(ls -A "$FAKE_HOME/.agents/bin" | grep '^\.agy-tui\.' || true)" ]
+
+  _with_antigravity
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg-second
+  [ "$status" -eq 0 ]
+  refute grep -qiE "agy-tui|TUI (launcher )?shim" <(printf '%s' "$output")
+  [ ! -e "$FAKE_HOME/.agents/bin/agy-tui" ]
 }
 
-@test "install --update: a failing Antigravity shim step warns once, and the Codex shim is still refreshed" {
+@test "install --update: places no shim even with Antigravity, and takes back this install's own, silently" {
   _restore_install
-  HOME="$FAKE_HOME" bash "$SK/scripts/drivers/types/codex/codex-shim-install.sh" install >/dev/null
-  local shim="$FAKE_HOME/.agents/bin/codex" tmp; tmp="$BATS_TEST_TMPDIR/codex-shim.stale"
-  sed 's#/scripts/drivers/types/codex/#/scripts/codex/#g' "$shim" > "$tmp"
-  cp "$tmp" "$shim"
-  grep -q '/scripts/codex/codex-shim.sh' "$shim"
-  # An agy-tui shim this install does not own is left alone, so remove it to
-  # make the update write a new one -- through the failing mv.
-  _fake_home_is_scratch
-  rm -f "$FAKE_HOME/.agents/bin/agy-tui"
-
-  local fake_bin; fake_bin="$(_agy_failing_mv_fixture)"
-  run env HOME="$FAKE_HOME" PATH="$fake_bin:$PATH" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  _with_antigravity
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
   [ "$status" -eq 0 ]
-  [ "$(grep -c 'could not install the Antigravity' <<<"$output")" -eq 1 ]
-  grep -q '/scripts/drivers/types/codex/codex-shim.sh' "$shim"
+  [ ! -e "$FAKE_HOME/.agents/bin/agy-tui" ]
+
+  _plant_own_shim
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  refute grep -qiE "agy-tui|TUI (launcher )?shim" <(printf '%s' "$output")
+  [ ! -e "$FAKE_HOME/.agents/bin/agy-tui" ]
+}
+
+@test "install --update: a TUI shim that is not this install's own stays" {
+  _restore_install
+  local shim="$FAKE_HOME/.agents/bin/agy-tui"
+  mkdir -p "$FAKE_HOME/.agents/bin"
+  printf '%s\n' '#!/usr/bin/env bash' 'echo user-owned' > "$shim"
+  local before; before="$(cat "$shim")"
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ "$(cat "$shim")" = "$before" ]
+
+  # Another install's shim (its owner line names a different install).
+  _fake_home_is_scratch
+  rm "$shim"
+  _plant_own_shim
+  sed_owner="$(printf '%s' "$SK")"
+  awk -v o="$sed_owner" '{ if ($0 ~ /^# agmsg-shim-owner: /) print "# agmsg-shim-owner: " o "-other/scripts/drivers/types/antigravity/agy-tui.sh"; else print }' \
+    "$shim" > "$shim.portable"
+  cat "$shim.portable" > "$shim"
+  rm -f "$shim.portable"
+  before="$(cat "$shim")"
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ "$(cat "$shim")" = "$before" ]
+
+  # A symlink is left alone even when its target is one of our shims.
+  _fake_home_is_scratch
+  rm "$shim"
+  _plant_own_shim
+  cp "$shim" "$FAKE_HOME/linked-agy-tui"
+  rm "$shim"
+  ln -s "$FAKE_HOME/linked-agy-tui" "$shim"
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ -L "$shim" ]
 }
 
 # A stand-in for a running agmsgd: listens on a socket recorded in install.db,
@@ -454,84 +442,29 @@ _pid_gone_harness() {   # <kill message>
   grep -qF "could not install the Antigravity skill" <<<"$output"
   refute grep -qF "+ installed /agmsg skill to ~/.gemini/config/skills/" <(printf '%s' "$output")
   [ -f "$SK/SKILL.md" ]
-  [ -f "$FAKE_HOME/.agents/bin/agy-tui" ]
+  [ ! -e "$FAKE_HOME/.agents/bin/agy-tui" ]
 }
 
-@test "install: Antigravity TUI shim resolves installed launcher and forwards actions first" {
+@test "install: Antigravity TUI launcher script resolves its install and forwards actions first" {
   skip_unless_linux
   _restore_install
-  local shim="$FAKE_HOME/.agents/bin/agy-tui"
-  [ -x "$shim" ]
-  grep -Fq "# agmsg-shim-owner: $SK/scripts/drivers/types/antigravity/agy-tui.sh" "$shim"
+  local shim="$SK/scripts/drivers/types/antigravity/agy-tui.sh"
+  [ -f "$shim" ]
 
-  run env HOME="$FAKE_HOME" PATH=/usr/bin:/bin "$shim" status \
+  run env HOME="$FAKE_HOME" PATH=/usr/bin:/bin bash "$shim" status \
     --project /tmp/not-joined --team demo --name agy
   [ "$status" -eq 0 ]
   grep -qF 'runtime: tui-pty not started' <<<"$output"
 
-  run env HOME="$FAKE_HOME" PATH=/usr/bin:/bin "$shim" reset-guard \
+  run env HOME="$FAKE_HOME" PATH=/usr/bin:/bin bash "$shim" reset-guard \
     --project /tmp/not-joined --team demo --name agy
   [ "$status" -eq 1 ]
   grep -qF 'no state exists for recovery' <<<"$output"
 
-  run env HOME="$FAKE_HOME" PATH=/usr/bin:/bin "$shim" ack \
+  run env HOME="$FAKE_HOME" PATH=/usr/bin:/bin bash "$shim" ack \
     --project /tmp/not-joined --team demo --name agy --batch batch-1 --confirm-id message-1
   [ "$status" -eq 1 ]
   [[ "$output" == *"no reservation or state exists for recovery"* ]]
-}
-
-@test "install: Antigravity TUI shim preserves foreign files and refreshes its owner only" {
-  mkdir -p "$FAKE_HOME/.agents/bin"
-  local shim="$FAKE_HOME/.agents/bin/agy-tui"
-  printf '%s\n' '#!/usr/bin/env bash' 'echo user-owned' > "$shim"
-  local before; before="$(cat "$shim")"
-
-  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
-  [ "$status" -eq 0 ]
-  refute grep -qF "agy-tui" <(printf '%s' "$output")
-  [ "$(cat "$shim")" = "$before" ]
-
-  rm "$shim"
-  HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --update
-  # Not `sed -i`: BSD sed (macOS) reads the word after -i as a BACKUP SUFFIX, so
-  # the expression is taken as the filename and the whole call fails with
-  # "invalid command code". `\n` in a replacement is a GNU extension too. awk
-  # does both portably. (#1073)
-  awk '{ if ($0 ~ /exec bash /) print "# stale"; print }' "$shim" > "$shim.portable"
-  cat "$shim.portable" > "$shim"
-  rm -f "$shim.portable"
-  HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --update
-  refute grep -q '^# stale$' "$shim"
-
-  local owned_before; owned_before="$(cat "$shim")"
-  HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg-second
-  [ "$(cat "$shim")" = "$owned_before" ]
-}
-
-@test "install: a second install's Antigravity TUI shim left owned by the first prints no line about it (#1815)" {
-  _restore_install
-  local shim="$FAKE_HOME/.agents/bin/agy-tui"
-  local before; before="$(cat "$shim")"
-  grep -Fq "# agmsg-shim-owner: $SK/scripts/drivers/types/antigravity/agy-tui.sh" "$shim"
-
-  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg-second
-  [ "$status" -eq 0 ]
-  refute grep -qF "agy-tui" <(printf '%s' "$output")
-  [ "$(cat "$shim")" = "$before" ]  # still the first install's, untouched
-}
-
-@test "install: Antigravity TUI shim replaces its symlink without writing through it" {
-  _restore_install
-  local shim="$FAKE_HOME/.agents/bin/agy-tui"
-  local linked="$FAKE_HOME/linked-agy-tui"
-  cp "$shim" "$linked"
-  rm "$shim"
-  ln -s "$linked" "$shim"
-
-  HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --update
-  [ ! -L "$shim" ]
-  [ -x "$shim" ]
-  cmp "$shim" "$linked"
 }
 
 @test "install: Antigravity TUI launcher resolves one registered identity" {
@@ -545,19 +478,105 @@ _pid_gone_harness() {   # <kill message>
   bash "$SK/scripts/join.sh" demo agy antigravity "$project"
 
   run env HOME="$FAKE_HOME" PATH="$FAKE_HOME/bin:$PATH" \
-    "$FAKE_HOME/.agents/bin/agy-tui" status --project "$project"
+    bash "$SK/scripts/drivers/types/antigravity/agy-tui.sh" status --project "$project"
   [ "$status" -eq 0 ]
   [[ "$output" == *"runtime: tui-pty not started"* ]]
 }
 
 @test "uninstall: removes only the owned Antigravity TUI shim" {
   _restore_install
+  _plant_own_shim
   local shim="$FAKE_HOME/.agents/bin/agy-tui"
   [ -f "$shim" ]
 
   HOME="$FAKE_HOME" bash "$REPO_ROOT/uninstall.sh" --yes
   [ ! -e "$shim" ]
 }
+
+# Every path under FAKE_HOME with its content checksum (directories and
+# symlinks by name), sorted: two equal snapshots mean nothing was changed.
+_uninstall_tree_snapshot() {
+  (cd "$FAKE_HOME" && find . -print | LC_ALL=C sort | while IFS= read -r p; do
+    if [ -f "$p" ] && [ ! -L "$p" ]; then printf '%s %s\n' "$(cksum <"$p")" "$p"
+    else printf 'node %s\n' "$p"; fi
+  done)
+}
+
+# One install with something in every place uninstall removes from: the
+# global command, a joined project's hooks, the Codex writable_roots, the
+# OpenCode/Hermes/Grok Build skill files and the shim.
+_uninstall_prompt_fixture() {
+  mkdir -p "$FAKE_HOME/.claude" "$FAKE_HOME/.codex" \
+    "$FAKE_HOME/.config/opencode" "$FAKE_HOME/.hermes" "$FAKE_HOME/.grok"
+  printf 'model = "gpt-test"\n' > "$FAKE_HOME/.codex/config.toml"
+  HOME="$FAKE_HOME" CODEX_HOME="$FAKE_HOME/.codex" bash "$REPO_ROOT/install.sh" >/dev/null
+  PROJECT="$FAKE_HOME/project"
+  mkdir -p "$PROJECT"
+  bash "$SK/scripts/join.sh" myteam alice claude-code "$PROJECT" >/dev/null
+  HOME="$FAKE_HOME" bash "$SK/scripts/delivery.sh" set turn claude-code "$PROJECT" >/dev/null
+  _plant_own_shim
+  [ -f "$FAKE_HOME/.claude/commands/agmsg.md" ]
+  grep -qF "$SK/" "$PROJECT/.claude/settings.local.json"
+  grep -qF "/.agmsg/agmsg/" "$FAKE_HOME/.codex/config.toml"
+  [ -f "$FAKE_HOME/.config/opencode/skills/agmsg/SKILL.md" ]
+}
+
+@test "uninstall: with no answer to the question (stdin /dev/null), nothing is changed (#2044)" {
+  # The question used to come after the commands, hooks, skill copies and
+  # shim were removed, and the Codex writable_roots and the other skill files
+  # went after it whatever the answer.
+  _uninstall_prompt_fixture
+  local before after
+  before="$(_uninstall_tree_snapshot)"
+  run env HOME="$FAKE_HOME" CODEX_HOME="$FAKE_HOME/.codex" bash "$SK/uninstall.sh" </dev/null
+  [ "$status" -eq 0 ]
+  grep -qF "Aborted. Nothing was changed." <<<"$output"
+  after="$(_uninstall_tree_snapshot)"
+  [ "$before" = "$after" ]
+}
+
+@test "uninstall: answering n to the install question changes nothing, --keep-data included (#2044)" {
+  _uninstall_prompt_fixture
+  local before after
+  before="$(_uninstall_tree_snapshot)"
+  run env HOME="$FAKE_HOME" CODEX_HOME="$FAKE_HOME/.codex" bash "$SK/uninstall.sh" <<<"n"
+  [ "$status" -eq 0 ]
+  grep -qF "Aborted. Nothing was changed." <<<"$output"
+  run env HOME="$FAKE_HOME" CODEX_HOME="$FAKE_HOME/.codex" bash "$SK/uninstall.sh" --keep-data <<<"n"
+  [ "$status" -eq 0 ]
+  grep -qF "Aborted. Nothing was changed." <<<"$output"
+  # --keep-data has no data question to ask.
+  refute grep -qF "Also remove its DB" <<<"$output"
+  after="$(_uninstall_tree_snapshot)"
+  [ "$before" = "$after" ]
+}
+
+@test "uninstall: y then n removes the install everywhere and keeps its DB and teams (#2044)" {
+  _uninstall_prompt_fixture
+  run env HOME="$FAKE_HOME" CODEX_HOME="$FAKE_HOME/.codex" bash "$SK/uninstall.sh" <<<$'y\nn'
+  [ "$status" -eq 0 ]
+  grep -qF "Also remove its DB (message history) and teams?" <<<"$output"
+  [ ! -e "$SK/scripts" ]
+  [ ! -f "$FAKE_HOME/.claude/commands/agmsg.md" ]
+  refute grep -qF "$SK/" "$PROJECT/.claude/settings.local.json"
+  refute grep -qF "/.agmsg/agmsg/" "$FAKE_HOME/.codex/config.toml"
+  [ ! -f "$FAKE_HOME/.config/opencode/skills/agmsg/SKILL.md" ]
+  [ -d "$SK/teams" ] || [ -d "$FAKE_HOME/.agmsg/agmsg/teams" ]
+  [ -d "$SK/db" ] || [ -d "$FAKE_HOME/.agmsg/agmsg/db" ]
+}
+
+@test "uninstall: y then y removes the install and its DB and teams, asked once each (#2044)" {
+  _uninstall_prompt_fixture
+  run env HOME="$FAKE_HOME" CODEX_HOME="$FAKE_HOME/.codex" bash "$SK/uninstall.sh" <<<$'y\ny'
+  [ "$status" -eq 0 ]
+  [ "$(grep -o "(y/n)" <<<"$output" | wc -l | tr -d " ")" -eq 2 ]
+  refute grep -qF "including DB and teams" <<<"$output"
+  [ ! -e "$SK/scripts" ]
+  [ ! -e "$SK/teams" ]
+  [ ! -e "$FAKE_HOME/.agmsg/agmsg/teams" ]
+  [ ! -f "$FAKE_HOME/.claude/commands/agmsg.md" ]
+}
+
 
 @test "uninstall: removes only the targeted install, leaving a second install's command, project hooks/commands, and writable_roots in place (#1400)" {
   # Ran uninstall.sh removed EVERY ~/.agents/skills/*/ install on the machine,
@@ -646,6 +665,7 @@ _pid_gone_harness() {   # <kill message>
   [ -f "$grok_second" ]
   grep -qF "$SK/" "$grok_rule_first"
   grep -qF "$sk_second/" "$grok_rule_second"
+  _plant_own_shim
   [ -f "$shim" ]
 
   # Run the COPY inside the "agmsg" install itself (the normal way a real
@@ -726,6 +746,7 @@ _pid_gone_harness() {   # <kill message>
   local shim="$FAKE_HOME/.agents/bin/agy-tui"
   [ -f "$cmd_first" ]
   [ -f "$cmd_second" ]
+  _plant_own_shim
   [ -f "$shim" ]
 
   # Run from a kept checkout ($REPO_ROOT/uninstall.sh, not either install's
@@ -1017,6 +1038,77 @@ EOF
   grep -q unrelated "$wrong_root/run/down/agmsgd.json"
 }
 
+# Opens a sqlite3 connection on $1 that holds an EXCLUSIVE transaction until
+# the caller writes COMMIT to fd 9, and reads its confirmation from fd 8.
+# The holder is registered with teardown's owned-pid mechanism before any
+# assertion can end the test.
+#
+# Bash 4+ feeds sqlite3 through a coprocess, like install-op-lock.sh. On
+# Windows, sqlite3.exe connected to a Git Bash mkfifo pair behaves as if
+# interactive: it prints its version banner first and holds its output back,
+# so the "held" line never arrives within the read timeout. Anonymous pipes
+# do not have that problem. Bash 3.2 has no coproc and keeps the fifo pair,
+# under $2 (inside $FAKE_HOME so teardown removes it). Windows also ends the
+# line with CR, which is stripped before the comparison.
+_hold_exclusive_sqlite() {
+  local db="$1" fifodir="$2" holder_pid read_fd write_fd line
+  if [ "${BASH_VERSINFO[0]:-3}" -ge 4 ]; then
+    eval 'coproc HELD_SQLITE { exec sqlite3 "$db" 2>&1; }'
+    holder_pid="$HELD_SQLITE_PID"
+    _agmsg_watch_pid "$holder_pid" "sqlite3 $db"
+    read_fd="${HELD_SQLITE[0]}"; write_fd="${HELD_SQLITE[1]}"
+    # Plain descriptors, so the releaser subshell in the caller inherits them.
+    eval "exec 8<&${read_fd} 9>&${write_fd}"
+    # Close the coprocess's own copies so 8/9 are the only ones: closing 9
+    # then really ends sqlite3's stdin, as it does for the fifo.
+    eval "exec ${read_fd}<&- ${write_fd}>&-"
+  else
+    mkdir -p "$fifodir"
+    mkfifo "$fifodir/in" "$fifodir/out"
+    sqlite3 "$db" < "$fifodir/in" > "$fifodir/out" 2>&1 &
+    holder_pid=$!
+    _agmsg_watch_pid "$holder_pid" "sqlite3 $db"
+    exec 9> "$fifodir/in"
+    exec 8< "$fifodir/out"
+  fi
+  printf '.timeout 1000\nBEGIN EXCLUSIVE;\nSELECT '"'"'held'"'"';\n' >&9
+  IFS= read -r -t 5 -u 8 line
+  line="${line%$'\r'}"
+  [ "$line" = held ]
+}
+
+# A CI-only (never reproduced locally) failure measured this week (bats #24,
+# 11-21 macOS run 44850365985, 11-23 ubuntu job 137494736304): "install.db:
+# reading the install id failed (sqlite3 rc=5)" right as install --update
+# started, immediately behind that same test's own prior sqlite3 write to
+# install.db. agmsg_install_db_ensure_meta's CREATE TABLE/SELECT/INSERT ran
+# with the default busy_timeout=0 -- the same race
+# agmsg_install_db_apply_schema below already guards against (see its own
+# comment), just missed here. Proven directly here, the same way: a
+# background writer holds an EXCLUSIVE transaction on the (not yet
+# bootstrapped) db file for longer than sqlite3's default busy_timeout but
+# well inside the 5000ms this function now asks for, and the call still
+# succeeds once that writer lets go. Remove the `.timeout 5000` from
+# agmsg_install_db_ensure_meta's CREATE TABLE call and this goes red with
+# exactly the measured "reading the install id failed (sqlite3 rc=5)" line.
+@test "agmsg_install_db_ensure_meta: tolerates a brief exclusive hold instead of failing immediately (flaky bats #24)" {
+  local lib="$REPO_ROOT/scripts/lib" db="$FAKE_HOME/install-meta.db"
+  # A real held EXCLUSIVE lock on the db file BEFORE it has ever been
+  # bootstrapped by ensure_meta itself -- this races ensure_meta's own
+  # first statement (CREATE TABLE IF NOT EXISTS), not a later read against
+  # an already-populated db.
+  _hold_exclusive_sqlite "$db" "$FAKE_HOME/meta-lock-fifos"
+  ( sleep 0.5; printf 'COMMIT;\n' >&9 2>/dev/null || true ) &
+  local releaser_pid=$!
+  run bash -c 'source "$1/sqlite-output.sh"; source "$1/install-db.sh"; agmsg_install_db_ensure_meta "$2"' _ "$lib" "$db"
+  wait "$releaser_pid" 2>/dev/null || true
+  exec 9>&- 8<&-
+  [ "$status" -eq 0 ]
+  [ -n "$output" ]
+  [ "$(sqlite3 "$db" "SELECT count(*) FROM meta;")" = 1 ]
+  [ "$(sqlite3 "$db" "SELECT install_id FROM meta;")" = "$output" ]
+}
+
 # A CI-only (never reproduced locally) failure measured on #1904: a schema
 # apply right after a prior test's real agmsgd stop occasionally failed with
 # "could not apply the daemon schema to install.db" -- `cmd_stop` confirms
@@ -1032,7 +1124,7 @@ EOF
 # the 5000ms this function now asks for, and the call still succeeds once
 # that writer lets go.
 @test "agmsg_install_db_apply_schema: tolerates a brief exclusive hold instead of failing immediately" {
-  local lib="$REPO_ROOT/scripts/lib" db="$FAKE_HOME/install.db" schema="$REPO_ROOT/scripts/daemon/schema.sql" fifodir in_fifo out_fifo holder_pid
+  local lib="$REPO_ROOT/scripts/lib" db="$FAKE_HOME/install.db" schema="$REPO_ROOT/scripts/daemon/schema.sql"
   # The real bootstrap, not a hand-rolled meta table: schema.sql expects
   # columns (schema_version among them) a minimal stand-in would not have,
   # which fails for an unrelated reason (a genuine schema mismatch) that
@@ -1041,32 +1133,10 @@ EOF
   bash -c 'source "$1/sqlite-output.sh"; source "$1/install-db.sh"; agmsg_install_db_ensure_meta "$2"' _ "$lib" "$db" >/dev/null
   # A real held EXCLUSIVE lock, not a fake one -- a plain heredoc/pipe into
   # sqlite3 hits EOF and ends the transaction as soon as it is written, so
-  # this needs the same fifo-backed, held-open connection pattern
-  # install-op-lock.sh uses for the same reason (sqlite3 only holds the lock
-  # for as long as its stdin stays open). Under $FAKE_HOME, not a separate
-  # mktemp dir outside it (review): this file's own teardown only removes
-  # $FAKE_HOME, so anything meant to be cleaned up automatically has to live
-  # there.
-  fifodir="$FAKE_HOME/lock-fifos"
-  in_fifo="$fifodir/in"; out_fifo="$fifodir/out"
-  mkdir -p "$fifodir"
-  mkfifo "$in_fifo" "$out_fifo"
-  sqlite3 "$db" < "$in_fifo" > "$out_fifo" 2>&1 &
-  holder_pid=$!
-  # Registered with teardown's own owned-pid mechanism IMMEDIATELY (before
-  # any assertion that could end the test, per that function's own
-  # docstring) -- rather than this test's own unconfirmed `kill` at the end,
-  # which both skips the ownership check every other teardown-reaped process
-  # in this file gets, and never runs at all if an assertion below fails
-  # first (review: this test's own assertions sit between the fork and that
-  # kill, exactly the gap #963 was raised about elsewhere in this file).
-  _agmsg_watch_pid "$holder_pid" "sqlite3 $db"
-  exec 9> "$in_fifo"
-  exec 8< "$out_fifo"
-  printf '.timeout 1000\nBEGIN EXCLUSIVE;\nSELECT '"'"'held'"'"';\n' >&9
-  local line
-  IFS= read -r -t 5 -u 8 line
-  [ "$line" = held ]
+  # this needs a held-open connection, the pattern install-op-lock.sh uses
+  # for the same reason (sqlite3 only holds the lock for as long as its stdin
+  # stays open). See _hold_exclusive_sqlite.
+  _hold_exclusive_sqlite "$db" "$FAKE_HOME/lock-fifos"
   # Released well inside this function's own 5000ms timeout, from a second
   # process so the release genuinely overlaps the foreground call below
   # rather than happening before it starts. Bounded and self-terminating
@@ -1316,6 +1386,118 @@ EOF
   run env PATH="$fake_bin:$PATH" bash "$SK/scripts/remote.sh" status testteam
   [ "$status" -eq 0 ]
   [[ "$output" == *"connected (engine running, pid $new_pid)"* ]]
+}
+
+# 1.9.3 refused every age-v1 team on an internet http:// address and its engine
+# stopped for good. An update to a version that accepts that address again
+# starts such an engine by itself; nobody who was syncing has to type anything.
+# Same fake node and ps as the #963 test above; entirely within FAKE_HOME.
+_resume_fixture() {  # $1 = last fatal message
+  _restore_install
+  bash "$SK/scripts/join.sh" testteam alice claude-code /tmp/install-resume-proj
+  local cfg="$SK/teams/testteam/config.json" escaped updated
+  escaped="$(sed "s/'/''/g" "$cfg")"
+  updated="$(sqlite_mem "
+    SELECT json_set('$escaped', '\$.remote_binding', json_object(
+      'endpoint', 'http://agmsg.example:8787',
+      'cipher_profile', 'age-v1',
+      'server_instance_id', '018f0000-0000-7000-8000-000000000001',
+      'remote_team_id', '018f0000-0000-7000-8000-000000000002',
+      'protocol_version', 1,
+      'capabilities', json_object('write_allowed_ciphers', json_array('age-v1')),
+      'connected_at', '2026-07-30T00:00:00Z',
+      'disconnected_at', null
+    ));")"
+  printf '%s\n' "$updated" > "$cfg"
+  mkdir -p "$SK/run"
+  printf '%s\n' '{"at":"2026-11-30T08:00:00.000Z","event":"engine.start"}' \
+    "{\"at\":\"2026-11-30T08:00:01.000Z\",\"event\":\"fatal\",\"message\":\"$1\"}" \
+    > "$SK/run/remote-sync.testteam.log"
+
+  RESUME_NODE="$SK/fake-node"; RESUME_BIN="$SK/fake-node-bin"
+  printf '%s\n' '#!/usr/bin/env bash' \
+    'if [ "${1:-}" = "--version" ]; then echo v23.0.0; exit 0; fi' \
+    'echo "{\"event\":\"capabilities\",\"startup_nonce\":\"${AGMSG_SYNC_START_NONCE:-}\"}"' \
+    'trap "exit 0" TERM INT' \
+    'while :; do sleep 1; done' > "$RESUME_NODE"
+  chmod +x "$RESUME_NODE"
+  mkdir -p "$RESUME_BIN"
+  printf '%s\n' '#!/usr/bin/env bash' \
+    'args=0' \
+    'case " $* " in *" -o args= "*) args=1 ;; esac' \
+    '[ "$args" = 1 ] || exec /bin/ps "$@"' \
+    "printf '%s\\n' 'bash $SK/scripts/internal/remote-sync.mjs run --team testteam'" > "$RESUME_BIN/ps"
+  chmod +x "$RESUME_BIN/ps"
+}
+
+@test "install --update: an age-v1 team that the previous version stopped for its http:// address is started again" {
+  _resume_fixture 'connected team endpoint is refused: it must be https://, or http:// to a private IP address. Move the team with `remote.sh set-endpoint --endpoint <url> <team>`.'
+  run env PATH="$RESUME_BIN:$PATH" bash "$SK/scripts/remote.sh" status testteam
+  grep -qF 'last fatal: connected team endpoint is refused' <<<"$output"
+
+  run env HOME="$FAKE_HOME" PATH="$RESUME_BIN:$PATH" AGMSG_NODE="$RESUME_NODE" \
+    bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  local pid=""
+  [ -f "$SK/run/remote-sync.testteam.pid" ] && pid="$(cat "$SK/run/remote-sync.testteam.pid")"
+  _agmsg_watch_pid "$pid" "$SK/scripts/internal/remote-sync.mjs run --team testteam"
+  [ "$status" -eq 0 ]
+  grep -qF "resuming the sync engine for 'testteam'" <<<"$output"
+  [ -n "$pid" ]
+  kill -0 "$pid"
+  run env PATH="$RESUME_BIN:$PATH" bash "$SK/scripts/remote.sh" status testteam
+  grep -qF "connected (engine running, pid $pid)" <<<"$output"
+}
+
+@test "install --update: the resume finds the team even when status keeps writing after the refusal line" {
+  # The match must not depend on the reader closing early: `status | grep -q`
+  # under pipefail let the writer die of SIGPIPE after the match and dropped
+  # the team (review). The status of the install being updated is made to
+  # write 128 KiB after the refusal line -- more than a pipe holds -- so a
+  # reader that stops at the match would always lose it.
+  _resume_fixture 'connected team endpoint is refused: it must be https://, or http:// to a private IP address. Move the team with `remote.sh set-endpoint --endpoint <url> <team>`.'
+  mv "$SK/scripts/remote.sh" "$SK/scripts/remote-real.sh"
+  printf '%s\n' '#!/usr/bin/env bash' \
+    'set -e  # as remote.sh: a failed write ends it, whether by SIGPIPE or EPIPE' \
+    'real="$(dirname "$0")/remote-real.sh"' \
+    'if [ "${1:-}" = status ] && [ "${2:-}" = testteam ]; then' \
+    '  echo called >> "$(dirname "$0")/../stub-called"' \
+    '  bash "$real" "$@" || exit $?' \
+    '  i=0; while [ "$i" -lt 2048 ]; do printf "%064d\n" "$i"; i=$((i + 1)); done' \
+    '  exit 0' \
+    'fi' \
+    'exec bash "$real" "$@"' > "$SK/scripts/remote.sh"
+  chmod +x "$SK/scripts/remote.sh"
+  run env PATH="$RESUME_BIN:$PATH" bash "$SK/scripts/remote.sh" status testteam
+  grep -qF 'last fatal: connected team endpoint is refused' <<<"$output"
+  [ "$(printf '%s\n' "$output" | wc -l)" -gt 2048 ]
+
+  run env HOME="$FAKE_HOME" PATH="$RESUME_BIN:$PATH" AGMSG_NODE="$RESUME_NODE" \
+    bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  local pid=""
+  [ -f "$SK/run/remote-sync.testteam.pid" ] && pid="$(cat "$SK/run/remote-sync.testteam.pid")"
+  _agmsg_watch_pid "$pid" "$SK/scripts/internal/remote-sync.mjs run --team testteam"
+  [ "$status" -eq 0 ]
+  # The long status was the one the installer read (once by this test above,
+  # at least once by the installer).
+  [ "$(grep -c called "$SK/stub-called")" -ge 2 ]
+  grep -qF "resuming the sync engine for 'testteam'" <<<"$output"
+  [ -n "$pid" ]
+  kill -0 "$pid"
+}
+
+@test "install --update: an engine stopped for any other reason is left stopped" {
+  _resume_fixture 'sync configuration does not match the connected team binding'
+  run env HOME="$FAKE_HOME" PATH="$RESUME_BIN:$PATH" AGMSG_NODE="$RESUME_NODE" \
+    bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  local pid=""
+  [ -f "$SK/run/remote-sync.testteam.pid" ] && pid="$(cat "$SK/run/remote-sync.testteam.pid")"
+  _agmsg_watch_pid "$pid" "$SK/scripts/internal/remote-sync.mjs run --team testteam"
+  [ "$status" -eq 0 ]
+  refute grep -qF 'resuming the sync engine' <<<"$output"
+  if [ -n "$pid" ]; then
+    run kill -0 "$pid"
+    [ "$status" -ne 0 ]
+  fi
 }
 
 # #1387: reproduces the exact shape that leaked a real fake-node engine for
@@ -3018,6 +3200,22 @@ CYG
   [ "$(shasum -a 256 "$SK/scripts/team.sh" | awk '{print $1}')" = "$unchanged_digest" ]
 }
 
+@test "install manifest records files as a JSON array, whatever SQLite does with a subquery's subtype (#1933)" {
+  local scripts="$FAKE_HOME/manifest-scripts" manifest="$FAKE_HOME/manifest.json"
+  mkdir -p "$scripts"
+  printf 'one\n' > "$scripts/one.sh"
+  run bash -c '. "$1/scripts/lib/install-manifest.sh"; agmsg_install_manifest_write "$2" "$3" 1.5.1 test-install 1 1' \
+    _ "$REPO_ROOT" "$scripts" "$manifest"
+  [ "$status" -eq 0 ]
+  # SQLite 3.54 turns an unwrapped scalar subquery's JSON into a string; json_type tells the two apart.
+  [ "$(sqlite3 :memory: "SELECT json_type(readfile('$(rf "$manifest")'), '\$.files');")" = array ]
+  # An older SQLite keeps the subtype by itself, so the wrapper that makes it version-independent is checked
+  # in the source too: every json_group_array subquery that goes into json_object is inside json(...).
+  local bad
+  bad="$(grep -nE "\(SELECT json_group_array" "$REPO_ROOT/scripts/lib/install-manifest.sh" | grep -v "json((SELECT json_group_array" || true)"
+  [ -z "$bad" ] || { echo "unwrapped json_group_array subquery: $bad" >&2; return 1; }
+}
+
 @test "install manifest batches safe names and checks its probe before publishing" {
   local scripts="$FAKE_HOME/manifest-scripts" safe_scripts="$FAKE_HOME/safe-manifest-scripts"
   local manifest="$FAKE_HOME/manifest.json"
@@ -3578,4 +3776,180 @@ CYG
   [ ! -e "$SK/CHANGELOG.md" ]
   [ -d "$SK/db" ]
   grep -Fq 'preserved team data' "$SK/teams/fixture-team/kept"
+}
+
+@test "install.sh: AGMSG_INSTALL_HOME redirects every per-agent command/skill write" {
+  local real="$FAKE_HOME/real-home" dest="$FAKE_HOME/install-home"
+  # The existence check that gates each per-agent write (install.sh's own
+  # "only write the Copilot/OpenCode/... skill if that ecosystem's dir is
+  # already there") moves with the destination too -- these markers go under
+  # $dest, not $real.
+  mkdir -p "$dest/.claude" "$dest/.copilot" "$dest/.config/opencode" "$dest/.hermes" "$dest/.grok" "$dest/.gemini/config"
+
+  HOME="$real" AGMSG_INSTALL_HOME="$dest" bash "$REPO_ROOT/install.sh" --cmd agmsg
+
+  # None of the command/skill destinations this change moves landed under the
+  # real HOME.
+  [ ! -e "$real/.agents" ]
+  [ ! -e "$real/.claude/commands/agmsg.md" ]
+  [ ! -e "$real/.copilot/skills/agmsg" ]
+  [ ! -e "$real/.config/opencode/skills/agmsg" ]
+  [ ! -e "$real/.hermes/skills/agmsg" ]
+  [ ! -e "$real/.grok/skills/agmsg" ]
+  [ ! -e "$real/.gemini/config/skills/agmsg" ]
+
+  # Everything landed under the override instead.
+  [ -f "$dest/.agents/skills/agmsg/SKILL.md" ]
+  [ -f "$dest/.claude/commands/agmsg.md" ]
+  [ -f "$dest/.copilot/skills/agmsg/SKILL.md" ]
+  [ -f "$dest/.config/opencode/skills/agmsg/SKILL.md" ]
+  [ -f "$dest/.hermes/skills/agmsg/SKILL.md" ]
+  [ -f "$dest/.grok/skills/agmsg/SKILL.md" ]
+  [ -f "$dest/.gemini/config/skills/agmsg/SKILL.md" ]
+
+  # AGMSG_INSTALL_HOME does NOT move the install's runtime state root
+  # (state-root.sh's agmsg_state_base, $AGMSG_HOME or ~/.agmsg by default) --
+  # that stays under the real HOME here, same as before this change. Not a
+  # regression to fix in this PR; documented so the test above cannot be
+  # misread as proving full HOME isolation.
+  [ -d "$real/.agmsg/agmsg" ]
+}
+
+@test "uninstall.sh: AGMSG_INSTALL_HOME removes the command/skill destinations from the override location (#1950)" {
+  local real="$FAKE_HOME/real-home" dest="$FAKE_HOME/install-home"
+  mkdir -p "$dest/.claude" "$dest/.copilot" "$dest/.config/opencode" "$dest/.hermes" "$dest/.grok" "$dest/.gemini/config"
+
+  HOME="$real" AGMSG_INSTALL_HOME="$dest" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ -f "$dest/.agents/skills/agmsg/SKILL.md" ]
+
+  HOME="$real" AGMSG_INSTALL_HOME="$dest" bash "$dest/.agents/skills/agmsg/uninstall.sh" --yes
+
+  [ ! -e "$dest/.claude/commands/agmsg.md" ]
+  [ ! -e "$dest/.copilot/skills/agmsg" ]
+  [ ! -e "$dest/.config/opencode/skills/agmsg" ]
+  [ ! -e "$dest/.hermes/skills/agmsg" ]
+  [ ! -e "$dest/.grok/skills/agmsg" ]
+  [ ! -e "$dest/.gemini/config/skills/agmsg" ]
+  # Neither the install nor the uninstall wrote any of these command/skill
+  # destinations under the real HOME.
+  [ ! -e "$real/.agents" ]
+  [ ! -e "$real/.claude/commands/agmsg.md" ]
+}
+
+@test "install.sh / uninstall.sh: AGMSG_INSTALL_HOME without CODEX_HOME edits the relocated Codex config, never the real one (#2059)" {
+  local real="$FAKE_HOME/real-home" dest="$FAKE_HOME/install-home"
+  mkdir -p "$real/.codex" "$dest/.codex"
+  printf 'model = "real"\n' > "$real/.codex/config.toml"
+  printf 'model = "dest"\n' > "$dest/.codex/config.toml"
+  local before; before="$(cksum < "$real/.codex/config.toml")"
+
+  HOME="$real" AGMSG_INSTALL_HOME="$dest" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$(cksum < "$real/.codex/config.toml")" = "$before" ]
+  [ ! -e "$real/.codex/config.toml.bak" ]
+  grep -qF "$dest/.agents/skills/agmsg/.install-op" "$dest/.codex/config.toml"
+
+  HOME="$real" AGMSG_INSTALL_HOME="$dest" bash "$dest/.agents/skills/agmsg/uninstall.sh" --yes
+  [ "$(cksum < "$real/.codex/config.toml")" = "$before" ]
+  refute grep -qF "$dest/.agents/skills/agmsg" "$dest/.codex/config.toml"
+}
+
+@test "install.sh: AGMSG_INSTALL_HOME with no relocated Codex config leaves the real one alone (#2059)" {
+  local real="$FAKE_HOME/real-home" dest="$FAKE_HOME/install-home"
+  mkdir -p "$real/.codex" "$dest"
+  printf 'model = "real"\n' > "$real/.codex/config.toml"
+  local before; before="$(cksum < "$real/.codex/config.toml")"
+
+  HOME="$real" AGMSG_INSTALL_HOME="$dest" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$(cksum < "$real/.codex/config.toml")" = "$before" ]
+  [ ! -e "$real/.codex/config.toml.bak" ]
+  [ ! -e "$dest/.codex" ]
+}
+
+@test "install.sh: an explicit CODEX_HOME still wins over AGMSG_INSTALL_HOME (#2059)" {
+  local real="$FAKE_HOME/real-home" dest="$FAKE_HOME/install-home" profile="$FAKE_HOME/profile"
+  mkdir -p "$real/.codex" "$dest/.codex" "$profile"
+  printf 'model = "real"\n' > "$real/.codex/config.toml"
+  printf 'model = "dest"\n' > "$dest/.codex/config.toml"
+  printf 'model = "profile"\n' > "$profile/config.toml"
+  local real_before dest_before
+  real_before="$(cksum < "$real/.codex/config.toml")"
+  dest_before="$(cksum < "$dest/.codex/config.toml")"
+
+  HOME="$real" AGMSG_INSTALL_HOME="$dest" CODEX_HOME="$profile" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  grep -qF "$dest/.agents/skills/agmsg/.install-op" "$profile/config.toml"
+  [ "$(cksum < "$real/.codex/config.toml")" = "$real_before" ]
+  [ "$(cksum < "$dest/.codex/config.toml")" = "$dest_before" ]
+}
+
+@test "install.sh / uninstall.sh: AGMSG_INSTALL_HOME unset behaves exactly like before (writes to HOME)" {
+  HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ -f "$SK/SKILL.md" ]
+  [ -f "$FAKE_HOME/.agents/skills/agmsg/SKILL.md" ]
+  HOME="$FAKE_HOME" bash "$SK/uninstall.sh" --yes
+  [ ! -e "$FAKE_HOME/.agents/skills/agmsg/SKILL.md" ]
+}
+
+@test "install.sh / uninstall.sh: no bare \$HOME write remains outside the AGMSG_INSTALL_HOME override (#1950)" {
+  # Every non-comment line that still names $HOME directly would bypass the
+  # override silently -- this is the regression check for that, not a style
+  # rule. The only live (non-comment) $HOME reference either script may have
+  # left is the INSTALL_HOME assignment itself.
+  run bash -c "grep -vE '^[[:space:]]*#' '$REPO_ROOT/install.sh' | grep -n '\\\$HOME' | grep -v 'INSTALL_HOME=\"\\\${AGMSG_INSTALL_HOME:-\\\$HOME}\"'"
+  [ "$status" -eq 1 ]
+  run bash -c "grep -vE '^[[:space:]]*#' '$REPO_ROOT/uninstall.sh' | grep -n '\\\$HOME' | grep -v 'INSTALL_HOME=\"\\\${AGMSG_INSTALL_HOME:-\\\$HOME}\"'"
+  [ "$status" -eq 1 ]
+}
+
+@test "install.sh / uninstall.sh: with AGMSG_INSTALL_HOME the output names the real location, not ~ (#1951)" {
+  local real="$FAKE_HOME/real-home" dest="$FAKE_HOME/install-home" out="$BATS_TEST_TMPDIR/out"
+  mkdir -p "$dest/.claude" "$dest/.copilot" "$dest/.config/opencode" "$dest/.hermes" "$dest/.grok" "$dest/.gemini/config"
+
+  HOME="$real" AGMSG_INSTALL_HOME="$dest" bash "$REPO_ROOT/install.sh" --cmd agmsg > "$out" 2>&1
+  grep -Fq "Installing to $dest/.agents/skills/agmsg/ ..." "$out"
+  grep -Fq "+ installed /agmsg command to $dest/.claude/commands/" "$out"
+  grep -Fq "+ installed /agmsg skill to $dest/.copilot/skills/" "$out"
+  grep -Fq "+ installed \$agmsg skill to $dest/.config/opencode/skills/" "$out"
+  grep -Fq "+ installed /agmsg skill to $dest/.hermes/skills/" "$out"
+  grep -Fq "+ installed /agmsg skill to $dest/.grok/skills/" "$out"
+  grep -Fq "+ installed /agmsg skill to $dest/.gemini/config/skills/" "$out"
+  grep -Fq "Installed to $dest/.agents/skills/agmsg/ (version" "$out"
+  run grep -F -e '~/.agents' -e '~/.claude' -e '~/.copilot' -e '~/.config' -e '~/.hermes' -e '~/.grok' -e '~/.gemini' "$out"
+  [ "$status" -eq 1 ]
+
+  HOME="$real" AGMSG_INSTALL_HOME="$dest" bash "$dest/.agents/skills/agmsg/uninstall.sh" --yes > "$out" 2>&1
+  grep -Fq -e "- removed /agmsg from $dest/.claude/commands/" "$out"
+  grep -Fq -e "- removed /agmsg skill from $dest/.copilot/skills/" "$out"
+  grep -Fq -e "- removed /agmsg skill from $dest/.gemini/config/skills/" "$out"
+  run grep -F '~/.' "$out"
+  [ "$status" -eq 1 ]
+
+  HOME="$real" AGMSG_INSTALL_HOME="$dest" bash "$REPO_ROOT/install.sh" --help > "$out" 2>&1
+  grep -Fq "  $dest/.agents/skills/<cmd>/scripts/join.sh" "$out"
+  HOME="$real" AGMSG_INSTALL_HOME="$dest" bash "$REPO_ROOT/uninstall.sh" --help > "$out" 2>&1
+  grep -Fq "under $dest/.agents/skills" "$out"
+}
+
+@test "install.sh / uninstall.sh: AGMSG_INSTALL_HOME unset keeps the ~ wording byte for byte (#1951)" {
+  local out="$BATS_TEST_TMPDIR/out"
+  mkdir -p "$FAKE_HOME/.claude" "$FAKE_HOME/.copilot" "$FAKE_HOME/.config/opencode" "$FAKE_HOME/.hermes" "$FAKE_HOME/.grok" "$FAKE_HOME/.gemini/config"
+
+  HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg > "$out" 2>&1
+  grep -Fxq "  Installing to ~/.agents/skills/agmsg/ ..." "$out"
+  grep -Fxq "  + installed /agmsg command to ~/.claude/commands/" "$out"
+  grep -Fxq "  + installed /agmsg skill to ~/.copilot/skills/" "$out"
+  grep -Fxq "  + installed \$agmsg skill to ~/.config/opencode/skills/" "$out"
+  grep -Fxq "  + installed /agmsg skill to ~/.hermes/skills/" "$out"
+  grep -Fxq "  + installed /agmsg skill to ~/.grok/skills/" "$out"
+  grep -Fxq "  + installed /agmsg skill to ~/.gemini/config/skills/" "$out"
+  grep -Fq "  ✓ Installed to ~/.agents/skills/agmsg/ (version" "$out"
+
+  HOME="$FAKE_HOME" bash "$SK/uninstall.sh" --yes > "$out" 2>&1
+  grep -Fxq "  - removed /agmsg from ~/.claude/commands/" "$out"
+  grep -Fxq "  - removed /agmsg skill from ~/.copilot/skills/" "$out"
+  grep -Fxq "  - removed /agmsg skill from ~/.gemini/config/skills/" "$out"
+
+  HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --help > "$out" 2>&1
+  grep -Fxq "  ~/.agents/skills/<cmd>/scripts/join.sh <team> <name> <type> <project>" "$out"
+  HOME="$FAKE_HOME" bash "$REPO_ROOT/uninstall.sh" --help > "$out" 2>&1
+  grep -Fxq "  --cmd <name>    Select one installation under ~/.agents/skills" "$out"
 }

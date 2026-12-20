@@ -345,7 +345,10 @@ prepare_push() {
   [ "$(printf '%s\n' "$result" | jq -sr '[.[]|select(.status=="imported")]|length')" -eq 1 ]
   [ "$(storage_history demo | jq -s '[.[]|select(.body=="opened later")]|length')" -eq 1 ]
   db=$(agmsg_db_path demo)
-  [ "$(agmsg_sqlite "$db" "SELECT status FROM sync_quarantine WHERE wire_id='550e8400-e29b-41d4-a716-446655440020';" | tr -d '\r')" = imported ]
+  # Imported and stored under its wire id; the quarantine row that only repeated
+  # it is cleaned up (#1966).
+  [ "$(agmsg_sqlite "$db" "SELECT COUNT(*) FROM sync_messages WHERE wire_id='550e8400-e29b-41d4-a716-446655440020';" | tr -d '\r')" -eq 1 ]
+  [ "$(agmsg_sqlite "$db" "SELECT COUNT(*) FROM sync_quarantine WHERE wire_id='550e8400-e29b-41d4-a716-446655440020';" | tr -d '\r')" -eq 0 ]
 }
 
 @test "sync contract: reprocess acknowledges a roster projection without making a message" {
@@ -432,8 +435,11 @@ prepare_push() {
   [ "$(storage_history demo |
     jq -s '[.[]|select(.body=="recovered by the newer parser")]|length')" -eq 1 ]
   db=$(agmsg_db_path demo)
+  # Recovered and stored; its quarantine row only repeated it and is cleaned up (#1966).
   [ "$(agmsg_sqlite "$db" \
-    "SELECT status FROM sync_quarantine WHERE wire_id='$malformed_wire';" | tr -d '\r')" = imported ]
+    "SELECT COUNT(*) FROM sync_messages WHERE wire_id='$malformed_wire';" | tr -d '\r')" -eq 1 ]
+  [ "$(agmsg_sqlite "$db" \
+    "SELECT COUNT(*) FROM sync_quarantine WHERE wire_id='$malformed_wire';" | tr -d '\r')" -eq 0 ]
   [ "$(agmsg_sqlite "$db" \
     "SELECT status FROM sync_quarantine WHERE wire_id='$auth_wire';" | tr -d '\r')" = authentication_failed ]
 
@@ -682,6 +688,151 @@ prepare_push() {
   [ "$(storage_list_unread demo bob | jq -s 'length')" -eq 0 ]
   db=$(agmsg_db_path demo)
   [ "$(agmsg_sqlite "$db" "SELECT transport_cursor FROM sync_bindings;" | tr -d '\r')" = 2 ]
+}
+
+@test "Stage-2 read frontier: each member stops at a hole with mail above it, at its own unread mail, and nowhere else" {
+  # The frontier is computed for every member in one statement. It pins the
+  # frontier rules member by member, so a rewrite of how that statement walks
+  # the held sequences (it held the store for 8 s at 64 members over 48,766
+  # messages) cannot move any of them.
+  local page prepared bob_ids
+  page=$(jq -nc '
+    def msg($s; $to): {type:"sync_pull_message",server_seq:($s|tostring),
+      id:("550e8400-e29b-41d4-a716-44665544010" + ($s|tostring)),
+      server_received_at:"2026-07-21T06:00:00.000000Z",
+      envelope:{v:1,cipher:"none",key_id:null,blob:"e30="},status:"importable",
+      policy_revision:"0",local_security_revision:"0",
+      projection:{body:("m" + ($s|tostring)),created_at:"2026-07-21T06:00:00.000000Z",
+                  from_agent:"alice",to_agent:$to}};
+    msg(1;"bob"), msg(2;"bob"), msg(3;"bob"), msg(5;"carol"), msg(6;"carol"),
+    {type:"sync_pull_cursor",next_after:"6"}')
+  printf '%s\n' "$page" | storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  bob_ids=$(storage_history demo | jq -r 'select(.to=="bob")|.id' | sed -n '1,2p')
+  # shellcheck disable=SC2086
+  storage_read_cursor_consume demo bob "$(storage_watch_tip demo:bob)" $bob_ids >/dev/null
+  prepared=$(jq -nc '
+    {type:"sync_read_context",min_available_seq:"0",current_seq:"6",
+     local_agents:["alice","bob","carol"],
+     members:[{member_id:"018f3f7e-0000-7000-8000-000000000020",name:"alice"},
+              {member_id:"018f3f7e-0000-7000-8000-000000000021",name:"bob"},
+              {member_id:"018f3f7e-0000-7000-8000-000000000022",name:"carol"}]}' |
+    storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1)
+  frontier() {
+    printf '%s\n' "$prepared" | jq -r --arg m "$1" \
+      'select(.type=="sync_read_frontier" and .member_id==$m)|.server_seq'
+  }
+  # alice has no mail: 1..3 are held and 4 is a hole with 5 held above it.
+  [ "$(frontier 018f3f7e-0000-7000-8000-000000000020)" = 3 ]
+  # bob read 1 and 2; 3 is his and unread.
+  [ "$(frontier 018f3f7e-0000-7000-8000-000000000021)" = 2 ]
+  # carol's unread mail is past the hole, so the hole is what stops her.
+  [ "$(frontier 018f3f7e-0000-7000-8000-000000000022)" = 3 ]
+}
+
+_max_pull() {
+  # $1 = status, $2 = to_agent: one message at the largest sequence.
+  local message
+  message=$(jq -nc --arg st "$1" --arg to "$2" '
+    {type:"sync_pull_message",server_seq:"9223372036854775807",
+     id:"550e8400-e29b-41d4-a716-446655440200",
+     server_received_at:"2026-07-21T06:00:00.000000Z",
+     envelope:{v:1,cipher:"none",key_id:null,blob:"e30="},status:$st,
+     policy_revision:"0",local_security_revision:"0"}
+    + (if $st=="importable" then {projection:{body:"last",created_at:"2026-07-21T06:00:00.000000Z",
+         from_agent:"alice",to_agent:$to}} else {reason:"fixture"} end)')
+  printf '%s\n%s\n' "$message" '{"type":"sync_pull_cursor","next_after":"9223372036854775807"}' |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+}
+
+_max_prepare() {
+  jq -nc '{type:"sync_read_context",min_available_seq:"9223372036854775806",
+    current_seq:"9223372036854775807",local_agents:["bob"],
+    members:[{member_id:"018f3f7e-0000-7000-8000-000000000010",name:"bob"}]}' |
+    storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 |
+    jq -r 'select(.type=="sync_read_frontier")|.server_seq'
+}
+
+_rq_pull() {   # <first> <last>: importable messages first..last, alternating bob/carol
+  jq -nc --argjson a "$1" --argjson b "$2" '
+    range($a; $b + 1) as $s |
+    {type:"sync_pull_message",server_seq:($s|tostring),
+     id:("550e8400-e29b-41d4-a716-" + ("000000000000" + ($s|tostring))[-12:]),
+     server_received_at:"2026-07-21T06:00:00.000000Z",
+     envelope:{v:1,cipher:"none",key_id:null,blob:"e30="},status:"importable",
+     policy_revision:"0",local_security_revision:"0",
+     projection:{body:("m" + ($s|tostring)),created_at:"2026-07-21T06:00:00.000000Z",
+                 from_agent:"alice",to_agent:(if $s % 2 == 0 then "bob" else "carol" end)}}'
+  printf '{"type":"sync_pull_cursor","next_after":"%s"}\n' "$2"
+}
+
+_rq_prepare() {
+  jq -nc '{type:"sync_read_context",min_available_seq:"0",current_seq:"8",
+     local_agents:["bob","carol"],
+     members:[{member_id:"018f3f7e-0000-7000-8000-000000000021",name:"bob"},
+              {member_id:"018f3f7e-0000-7000-8000-000000000022",name:"carol"}]}' |
+    storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 |
+    jq -c 'select(.type=="sync_read_frontier")' | LC_ALL=C sort
+}
+
+@test "read frontier: a message whose quarantine row was swept is held by its mapping, as before the sweep" {
+  # A store filled before the #1966 sweep and drained part of the way: the same
+  # messages, some with quarantine rows and some without. The frontier must not
+  # depend on which.
+  local before after db
+  export AGMSG_SYNC_SWEEP_MS=0   # keep every quarantine row, as before the sweep
+  _rq_pull 1 8 | storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  db=$(agmsg_db_path demo)
+  [ "$(agmsg_sqlite "$db" 'SELECT count(*) FROM sync_quarantine;' | tr -d '\r')" -eq 8 ]
+  before=$(_rq_prepare)
+  [ -n "$before" ]
+  agmsg_sqlite "$db" "DELETE FROM sync_quarantine WHERE server_seq IN ('1','2','3','4');"
+  [ "$(agmsg_sqlite "$db" 'SELECT count(*) FROM sync_quarantine;' | tr -d '\r')" -eq 4 ]
+  after=$(_rq_prepare)
+  [ "$after" = "$before" ]
+}
+
+@test "read-prepare finds each quarantine row by its sequence through the index, not by a scan" {
+  # The statement that builds the held set asks, for every mapped message and
+  # every roster sequence, whether a quarantine row has the same sequence. With
+  # CAST(q.server_seq AS INTEGER) on the left that question could not use
+  # UNIQUE(server_instance_id,remote_team_id,protocol_version,server_seq), so
+  # each row walked the team's whole quarantine inside the write transaction:
+  # 548 s on a 32,000-message store with half its quarantine swept, every send
+  # failing meanwhile. The plan of the shipped statement is checked here, so a
+  # rewrite that loses the index fails without a slow store.
+  local db stmt plan
+  _rq_pull 1 2 | storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  db=$(agmsg_db_path demo)
+  stmt=$(awk '/^    INSERT INTO read_held\(seq,viol,to_agent,local_position,msg_id\)/{p=1}
+              p{print}
+              /^    SELECT seq,viol,to_agent,local_position,msg_id FROM joined;/{exit}' \
+    "$SCRIPTS/drivers/storage/sqlite-sync.sh" |
+    sed -e "s/\\\$tl/demo/g" -e "s/\\\$server/$SERVER_ID/g" -e "s/\\\$remote/$TEAM_ID/g" \
+        -e "s/\\\$protocol/1/g" -e "s/\\\$generation/g/g")
+  grep -Fq 'INSERT INTO read_held' <<<"$stmt"
+  grep -Fq 'FROM joined;' <<<"$stmt"
+  plan=$(sqlite3 "$db" "CREATE TEMP TABLE roster_read_seqs(server_seq INTEGER PRIMARY KEY);
+    CREATE TEMP TABLE read_held(seq INTEGER NOT NULL,viol INTEGER NOT NULL,
+      to_agent TEXT,local_position INTEGER,msg_id TEXT);
+    EXPLAIN QUERY PLAN $stmt")
+  # The two per-row lookups: by sequence, through the unique index.
+  [ "$(grep -c 'SEARCH q USING INDEX sqlite_autoindex_sync_quarantine_2 (.*server_seq=?)' <<<"$plan")" -eq 2 ]
+  refute grep -Eq 'SCAN q( |$)' <<<"$plan"
+}
+
+@test "read frontier at the largest sequence: a message that fails on its own still stops it" {
+  # A held run that reaches 9223372036854775807 has no next sequence, so there
+  # is no hole to bound it; the checks inside the run must still apply up to top.
+  _max_pull malformed bob
+  [ "$(_max_prepare)" = 9223372036854775806 ]
+}
+
+@test "read frontier at the largest sequence: the member's own unread mail stops it, and reading it lets it through" {
+  _max_pull importable bob
+  [ "$(_max_prepare)" = 9223372036854775806 ]
+  storage_read_cursor_consume demo bob "$(storage_watch_tip demo:bob)" \
+    "$(storage_history demo | jq -r 'select(.to=="bob")|.id')" >/dev/null
+  [ "$(_max_prepare)" = 9223372036854775807 ]
 }
 
 @test "Stage-2 rename mismatch blocks remote frontier in either ordering" {
@@ -1993,4 +2144,217 @@ bodies_through_sync() {  # prints B's bodies, hex, in sequence order, one per li
     | storage_sync_prepare_push demo "$SERVER_ID" "$TEAM_ID" 1 100)
   [ "$(printf '%s\n' "$out" | jq -r 'select(.type=="sync_push_candidate") | .local_position')" = "$good" ]
   [ "$(printf '%s\n' "$out" | grep -c '"type":"sync_skipped"')" = 0 ]
+}
+
+# ---- #1966: imported and reconciled quarantine rows that only repeat a stored message ----
+
+_1966_page() {
+  # A pull page of importable messages to bob at the given server sequences.
+  local page="" i=0 seq last
+  for seq in "$@"; do
+    i=$((i+1))
+    page="${page}$(jq -nc --arg s "$seq" --arg n "$i" '
+      {type:"sync_pull_message",server_seq:$s,
+       id:("550e8400-e29b-41d4-a716-4466554409"+(if ($n|length)==1 then "0"+$n else $n end)),
+       server_received_at:"2026-07-21T06:00:00.000000Z",
+       envelope:{v:1,cipher:"none",key_id:null,blob:"e30="},status:"importable",
+       policy_revision:"0",local_security_revision:"0",
+       projection:{body:("msg "+$n),created_at:"2026-07-21T06:00:00.000000Z",
+                   from_agent:"alice",to_agent:"bob"}}')
+"
+  done
+  last="${!#}"
+  printf '%s{"type":"sync_pull_cursor","next_after":"%s"}\n' "$page" "$last"
+}
+
+_1966_sql() { agmsg_sqlite "$(agmsg_db_path demo)" "$1" | tr -d '\r'; }
+
+_1966_restore_rows() {
+  # Put back the quarantine rows the cleanup removed, as a store that has not
+  # been cleaned yet holds them.
+  _1966_sql "INSERT OR IGNORE INTO sync_quarantine
+    SELECT local_team,server_instance_id,remote_team_id,protocol_version,
+           driver_generation,server_seq,wire_id,'2026-07-21T06:00:00.000000Z',
+           envelope_v,cipher,key_id,blob,
+           CASE WHEN direction='pull' THEN 'imported' ELSE 'reconciled' END,
+           '0','0',NULL FROM sync_messages;" >/dev/null
+}
+
+_1966_cursor_only() {
+  printf '%s\n' "{\"type\":\"sync_pull_cursor\",\"next_after\":\"$1\"}" |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+}
+
+@test "quarantine cleanup: a page that imports messages leaves no duplicate of them in quarantine (#1966)" {
+  _1966_page 1 2 3 | storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  [ "$(_1966_sql "SELECT COUNT(*) FROM sync_messages;")" -eq 3 ]
+  [ "$(_1966_sql "SELECT COUNT(*) FROM events WHERE type='message_sent';")" -eq 3 ]
+  [ "$(_1966_sql "SELECT COUNT(*) FROM sync_quarantine;")" -eq 0 ]
+}
+
+@test "quarantine cleanup: only imported/reconciled rows with no reason and an identical mapping go (#1966)" {
+  _1966_page 1 2 3 4 5 | storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  _1966_restore_rows
+  [ "$(_1966_sql "SELECT COUNT(*) FROM sync_quarantine;")" -eq 5 ]
+  local w
+  w() { _1966_sql "SELECT wire_id FROM sync_messages WHERE server_seq='$1';"; }
+  _1966_sql "UPDATE sync_quarantine SET reason='kept for review' WHERE wire_id='$(w 2)';
+    UPDATE sync_quarantine SET status='corrupt_state' WHERE wire_id='$(w 3)';
+    UPDATE sync_quarantine SET blob='e31=' WHERE wire_id='$(w 4)';
+    UPDATE sync_quarantine SET status='reconciled' WHERE wire_id='$(w 5)';
+    INSERT INTO sync_quarantine SELECT local_team,server_instance_id,remote_team_id,
+      protocol_version,driver_generation,'90','aaaaaaaa-0000-4000-8000-000000000090',
+      server_received_at,envelope_v,cipher,key_id,blob,'imported','0','0',NULL
+      FROM sync_quarantine WHERE server_seq='1';
+    INSERT INTO sync_quarantine SELECT local_team,server_instance_id,remote_team_id,
+      protocol_version,driver_generation,'91','aaaaaaaa-0000-4000-8000-000000000091',
+      server_received_at,envelope_v,cipher,key_id,blob,'malformed','0','0','bad'
+      FROM sync_quarantine WHERE server_seq='1';" >/dev/null
+  [ "$(_1966_sql "SELECT COUNT(*) FROM sync_quarantine;")" -eq 7 ]
+  _1966_cursor_only 5
+  # Gone: seq 1 (imported) and seq 5 (reconciled). Kept: the reason row, the
+  # corrupt_state row, the row whose envelope differs from its mapping, the row
+  # with no mapping, and the malformed one.
+  [ "$(_1966_sql "SELECT group_concat(server_seq) FROM (SELECT server_seq FROM sync_quarantine ORDER BY CAST(server_seq AS INTEGER));")" = 2,3,4,90,91 ]
+}
+
+@test "quarantine cleanup: pulling the same page again after the cleanup imports nothing twice and finds no conflict (#1966)" {
+  _1966_page 1 2 3 | storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  [ "$(_1966_sql "SELECT COUNT(*) FROM sync_quarantine;")" -eq 0 ]
+  local before
+  before=$(_1966_sql "SELECT (SELECT COUNT(*) FROM events), (SELECT COUNT(*) FROM messages),
+    (SELECT COUNT(*) FROM sync_messages), (SELECT group_concat(wire_id||':'||server_seq) FROM sync_messages);")
+  # The same page delivered again, with the rows gone ...
+  _1966_page 1 2 3 | storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  [ "$(_1966_sql "SELECT (SELECT COUNT(*) FROM events), (SELECT COUNT(*) FROM messages),
+    (SELECT COUNT(*) FROM sync_messages), (SELECT group_concat(wire_id||':'||server_seq) FROM sync_messages);")" = "$before" ]
+  [ "$(_1966_sql "SELECT COUNT(*) FROM sync_conflicts;")" -eq 0 ]
+  [ "$(_1966_sql "SELECT COUNT(*) FROM sync_quarantine;")" -eq 0 ]
+  # ... and with the rows still there (a store not cleaned yet).
+  _1966_restore_rows
+  _1966_page 1 2 3 | storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  [ "$(_1966_sql "SELECT (SELECT COUNT(*) FROM events), (SELECT COUNT(*) FROM messages),
+    (SELECT COUNT(*) FROM sync_messages), (SELECT group_concat(wire_id||':'||server_seq) FROM sync_messages);")" = "$before" ]
+  [ "$(_1966_sql "SELECT COUNT(*) FROM sync_conflicts;")" -eq 0 ]
+  [ "$(storage_list_unread demo bob | jq -s 'length')" -eq 3 ]
+}
+
+@test "quarantine cleanup: a server sequence already mapped still conflicts with another wire id after the cleanup (#1966)" {
+  _1966_page 1 2 | storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  [ "$(_1966_sql "SELECT COUNT(*) FROM sync_quarantine;")" -eq 0 ]
+  # Sequence 2 arrives again under a different wire id, and wire id 1 under a
+  # different envelope: both must still be refused, answered by the mapping.
+  local other
+  other=$(jq -nc '
+    {type:"sync_pull_message",server_seq:"2",id:"550e8400-e29b-41d4-a716-4466554409ff",
+     server_received_at:"2026-07-21T06:00:00.000000Z",
+     envelope:{v:1,cipher:"none",key_id:null,blob:"e30="},status:"importable",
+     policy_revision:"0",local_security_revision:"0",
+     projection:{body:"impostor",created_at:"2026-07-21T06:00:00.000000Z",
+                 from_agent:"alice",to_agent:"bob"}}')
+  printf '%s\n%s\n' "$other" '{"type":"sync_pull_cursor","next_after":"2"}' |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  [ "$(_1966_sql "SELECT COUNT(*) FROM sync_conflicts WHERE wire_id='550e8400-e29b-41d4-a716-4466554409ff';")" -eq 1 ]
+  [ "$(_1966_sql "SELECT COUNT(*) FROM events WHERE type='message_sent';")" -eq 2 ]
+  local changed
+  changed=$(_1966_page 1 | sed 's/"blob":"e30="/"blob":"e31="/')
+  printf '%s\n' "$changed" | storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  [ "$(_1966_sql "SELECT COUNT(*) FROM sync_conflicts WHERE wire_id='550e8400-e29b-41d4-a716-446655440901';")" -eq 1 ]
+  [ "$(_1966_sql "SELECT COUNT(*) FROM events WHERE type='message_sent';")" -eq 2 ]
+}
+
+@test "quarantine cleanup: the read frontier is the same with the rows removed as with them there (#1966)" {
+  _968_apply_messages 3 4 5 6
+  [ "$(_1966_sql "SELECT COUNT(*) FROM sync_quarantine;")" -eq 0 ]
+  local cleaned with_rows
+  cleaned=$(_968_prepare 6 '["1","2"]')
+  [ "$(_968_frontier "$cleaned")" = 6 ]
+  _1966_restore_rows
+  with_rows=$(_968_prepare 6 '["1","2"]')
+  [ "$cleaned" = "$with_rows" ]
+  # A message that never arrived still pins it, cleaned or not.
+  _1966_sql "DELETE FROM sync_quarantine; DELETE FROM sync_messages WHERE server_seq='4';" >/dev/null
+  [ "$(_968_frontier "$(_968_prepare 6 '["1","2"]')")" = 3 ]
+}
+
+@test "quarantine cleanup: a read frontier from the server marks cleaned messages read (#1966)" {
+  _1966_page 1 2 | storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  [ "$(_1966_sql "SELECT COUNT(*) FROM sync_quarantine;")" -eq 0 ]
+  [ "$(storage_list_unread demo bob | jq -s 'length')" -eq 2 ]
+  printf '%s\n' '{"type":"sync_read_context","min_available_seq":"0","current_seq":"2","local_agents":["bob"],"members":[{"member_id":"018f3f7e-0000-7000-8000-000000000010","name":"bob"}]}' |
+    storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  printf '%s\n%s\n' \
+    '{"type":"sync_read_snapshot","min_available_seq":"0","current_seq":"2"}' \
+    '{"type":"sync_read_frontier","member_id":"018f3f7e-0000-7000-8000-000000000010","server_seq":"2"}' |
+    storage_sync_apply_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  [ "$(storage_list_unread demo bob | jq -s 'length')" -eq 0 ]
+}
+
+@test "quarantine cleanup: a backlog is taken over several pulls, each bounded by time (#1966)" {
+  _1966_page 1 | storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  _1966_sql "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10500)
+    INSERT INTO sync_messages
+      (local_team,server_instance_id,remote_team_id,protocol_version,driver_generation,
+       local_position,local_id,wire_id,envelope_v,cipher,key_id,blob,server_seq,direction)
+    SELECT m.local_team,m.server_instance_id,m.remote_team_id,m.protocol_version,
+           m.driver_generation,1000000+i,'bulk-'||i,'bulk-wire-'||i,1,'none',NULL,'e30=',
+           CAST(1000+i AS TEXT),'pull'
+      FROM n, (SELECT * FROM sync_messages LIMIT 1) m;
+    INSERT INTO sync_quarantine
+    SELECT local_team,server_instance_id,remote_team_id,protocol_version,driver_generation,
+           server_seq,wire_id,'2026-07-21T06:00:00.000000Z',1,'none',NULL,'e30=','imported','0','0',NULL
+      FROM sync_messages WHERE wire_id LIKE 'bulk-wire-%';" >/dev/null
+  [ "$(_1966_sql "SELECT COUNT(*) FROM sync_quarantine;")" -eq 10500 ]
+  # With no time to spend a call removes nothing, and the pull still succeeds:
+  # the bound is on how long the call may keep the store, not on a row count.
+  AGMSG_SYNC_SWEEP_MS=0 _1966_cursor_only 1
+  [ "$(_1966_sql "SELECT COUNT(*) FROM sync_quarantine;")" -eq 10500 ]
+  # With the default bound each pull removes some, and the backlog is gone after
+  # a few. Whatever the speed of the machine, every pull makes progress.
+  local before after pulls=0
+  before=10500
+  while [ "$before" -gt 0 ] && [ "$pulls" -lt 200 ]; do
+    _1966_cursor_only 1
+    after="$(_1966_sql "SELECT COUNT(*) FROM sync_quarantine;")"
+    [ "$after" -lt "$before" ]
+    before="$after"
+    pulls=$((pulls + 1))
+  done
+  [ "$before" -eq 0 ]
+}
+
+@test "quarantine cleanup: past its deadline a call visits no candidate rows (#1966)" {
+  _1966_page 1 | storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  # 2,000 rows the cleanup must keep (malformed): each batch would walk all of them.
+  _1966_sql "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2000)
+    INSERT INTO sync_quarantine
+    SELECT local_team,server_instance_id,remote_team_id,protocol_version,driver_generation,
+           CAST(900000+i AS TEXT),'keep-'||i,'2026-07-21T06:00:00.000000Z',1,'none',NULL,'e30=',
+           'malformed','0','0',NULL
+      FROM n, (SELECT * FROM sync_messages LIMIT 1);" >/dev/null
+  local db steps_none steps_all
+  db="$(agmsg_db_path demo)"
+  # SQLite's own count of the work each statement did, not a clock.
+  steps_none="$(_sqlite_sync_quarantine_sweep_sql 0 | sqlite3 -cmd '.stats vmstep' "$db" 2>&1 | awk '/VM-steps/ {n+=$2} END {print n+0}')"
+  steps_all="$(_sqlite_sync_quarantine_sweep_sql 600000 | sqlite3 -cmd '.stats vmstep' "$db" 2>&1 | awk '/VM-steps/ {n+=$2} END {print n+0}')"
+  [ "$steps_none" -lt 500 ]
+  [ "$steps_all" -gt 100000 ]
+  # And the call itself treats running out of time as the end of the call, not a failure.
+  AGMSG_SYNC_SWEEP_MS=0 run _1966_cursor_only 1
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"could not clean up"* ]]
+}
+
+@test "quarantine cleanup: a cleanup that fails is reported, does not fail the pull, and is retried (#1966)" {
+  _1966_page 1 2 | storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  _1966_restore_rows
+  _1966_sql "CREATE TRIGGER no_delete BEFORE DELETE ON sync_quarantine
+    BEGIN SELECT RAISE(ABORT,'no delete'); END;" >/dev/null
+  run _1966_cursor_only 2
+  [ "$status" -eq 0 ]
+  printf '%s\n' "$output" | grep -qF "could not clean up imported quarantine rows"
+  [ "$(_1966_sql "SELECT COUNT(*) FROM sync_quarantine;")" -eq 2 ]
+  _1966_sql "DROP TRIGGER no_delete;" >/dev/null
+  _1966_cursor_only 2
+  [ "$(_1966_sql "SELECT COUNT(*) FROM sync_quarantine;")" -eq 0 ]
 }

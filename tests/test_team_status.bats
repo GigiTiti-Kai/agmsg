@@ -496,7 +496,7 @@ _herdr_observe_stub() {   # <entries-json>
   ps() {
     case "$*" in
       *tpgid*) printf '85225\n' ;;
-      *command*) printf 'claude -n team-alice\n' ;;
+      *pgid*command*) printf '85225 claude -n team-alice\n99 -bash\n' ;;
     esac
   }
   run terminal_team_input_ready '%3' claude
@@ -512,12 +512,30 @@ _herdr_observe_stub() {   # <entries-json>
   ps() {
     case "$*" in
       *tpgid*) printf '64066\n' ;;
-      *command*) printf '/bin/zsh\n' ;;
+      *pgid*command*) printf '64066 /bin/zsh\n' ;;
     esac
   }
   run terminal_team_input_ready '%3' claude
   [ "$status" -eq 1 ]
   [ "$output" = not_ready:foreground_cli_mismatch ]
+}
+
+@test "tmux readiness finds the expected CLI as a child in the group, not only the leader (spawn's own boot script owns the group)" {
+  install_team_fake_tmux
+  # shellcheck disable=SC1090
+  source "$SCRIPTS/drivers/terminals/tmux/ops.sh"
+  ps() {
+    case "$*" in
+      # The leader (same pid as the group, tpgid) is the boot script's own
+      # shell; the CLI is a child sharing the SAME pgid. A leader-only check
+      # would see "bash" and answer not_ready -- this must see "claude".
+      *tpgid*) printf '70001\n' ;;
+      *pgid*command*) printf '70001 /bin/bash /tmp/agmsg-spawn/boot-ABCDEF.command\n70001 claude -n team-alice\n99 -bash\n' ;;
+    esac
+  }
+  run terminal_team_input_ready '%3' claude
+  [ "$status" -eq 0 ]
+  [ "$output" = ready ]
 }
 
 @test "tmux observation reads the key and CLI title from a bare pane" {
@@ -745,4 +763,44 @@ EOF
   [ "$status" -eq 0 ]
   [ "$output" = "unknown adapter probe timed out for poke" ]
   refute grep -qF 'no adapter for' <<<"$output"
+}
+
+# --- desktop app seats: one wording for both hosts ------------------------------
+#
+# A desktop conversation has no pane. claude-code's name is read from the title
+# (n/a on a pane-less host); codex's is read from the screen, which used to try a
+# peek, get the app's refusal and print unknown:screen_unreadable, so a codex-app
+# seat read identity=unverified next to a claude-desktop seat's n/a.
+_desktop_identity() {   # <terminal> <type>
+  # shellcheck disable=SC1090
+  source "$SCRIPTS/lib/type-registry.sh"
+  # shellcheck disable=SC1090
+  source "$SCRIPTS/drivers/terminals/$1/ops.sh"
+  agmsg_team_identity_loaded app4 seat "$2" "$1" some-id
+}
+
+@test "desktop seats: codex-app and claude-desktop read the same n/a identity and cli_session" {
+  run _desktop_identity codex-app codex
+  [ "$status" -eq 0 ]
+  codex_row="$output"
+  run _desktop_identity claude-desktop claude-code
+  [ "$status" -eq 0 ]
+  [ "$output" = "$codex_row" ]
+  IFS=$'\t' read -r _a _b _c _d _e _f _g pane_cell key_cell session_cell consistency <<<"$output"
+  [ "$session_cell" = n/a:no_addressable_pane ]
+  [ "$consistency" = n/a ]
+}
+
+@test "desktop seats: codex-app cli_session is n/a, never screen_unreadable" {
+  run _desktop_identity codex-app codex
+  [ "$status" -eq 0 ]
+  if grep -q 'screen_unreadable' <<<"$output"; then return 1; fi
+  grep -q 'n/a:no_addressable_pane' <<<"$output"
+  [ "$(awk -F'\t' '{print $NF}' <<<"$output")" = n/a ]
+}
+
+@test "desktop seats: the JSON cli_session of a codex-app seat is status n/a" {
+  run agmsg_team_identity_json n/a:no_addressable_pane team-seat n/a:no_addressable_pane
+  [ "$status" -eq 0 ]
+  [ "$(sqlite3 :memory: "SELECT json_extract('$output','\$.status');")" = n/a ]
 }

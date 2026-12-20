@@ -292,7 +292,7 @@ test('Windows: a seat is no longer blocked as unsupported', async (t) => {
 });
 
 for (const reason of ['socket_error:ENOENT', 'messaging_socket_missing', 'connect_failed', 'socket_write_error:EPIPE', 'send_timeout', 'socket_error:ECONNREFUSED']) {
-  test(`send failure records its reason and retries the same socket on the next poll: ${reason}`, async (t) => {
+  test(`send failure records its reason; a non-missing failure retries the same socket on the next poll: ${reason}`, async (t) => {
     const { db, state } = channelFixture(t, 'win32');
     let calls = 0;
     const channel = createClaudeCodeQueueChannel({ ...state.options, send: async () => ++calls === 1 ? { state: 'failed', reason } : { state: 'sent' } });
@@ -300,6 +300,14 @@ for (const reason of ['socket_error:ENOENT', 'messaging_socket_missing', 'connec
     const missing = ['socket_error:ENOENT', 'messaging_socket_missing'].includes(reason);
     assert.equal(seatBrief(channel).reason, missing ? 'messaging_socket_missing' : `send_failed:${reason}`);
     assert.equal(db.prepare('SELECT state FROM beta_claude_queue').get().state, 'expired');
+    if (missing) {
+      // A pipe that answered "not there" is not dialed again each poll; the
+      // sessions file is asked for the session's live pipe instead (#2039).
+      await channel.pollOnce();
+      assert.equal(calls, 1);
+      await channel.stop();
+      return;
+    }
     await channel.pollOnce();
     assert.equal(calls, 2, 'the same path is retried without a new destination record');
     assert.deepEqual(db.prepare('SELECT state FROM beta_claude_queue ORDER BY id').all().map((row) => row.state), ['expired', 'confirmed']);
@@ -330,6 +338,32 @@ test('Windows pipe: the preflight makes no connection, and an authenticated nudg
   await new Promise((resolve) => setTimeout(resolve, 200));
   assert.equal(connections, 1);
   assert.deepEqual(JSON.parse(lines[0]), { type: 'auth', token: 'tok-w' });
+});
+
+// #2095: a seat that was joined and named but never given a destination was
+// only logged (messaging_destination_missing), for days. It gets the same down
+// record as a seat whose socket went away, after the same 10 minutes, and the
+// record goes once a destination is recorded and answers.
+test('a seat with no recorded destination gets a down record after 10 minutes, cleared once it has one', async (t) => {
+  const f = missingSocketFixture(t, () => ({ state: 'unknown', reason: 'unused' }), () => ({ state: 'ok' }));
+  f.state.record = { messaging_socket: '' };
+  await f.channel.pollOnce();
+  assert.equal(`${seatBrief(f.channel).state}/${seatBrief(f.channel).reason}`, 'unaddressable/messaging_destination_missing');
+  assert.equal(f.calls.sets.length, 0);
+  f.state.minutes = 9; await f.channel.pollOnce();
+  assert.equal(f.calls.sets.length, 0);
+  f.state.minutes = 10; await f.channel.pollOnce();
+  assert.equal(f.calls.sets.length, 1);
+  assert.equal(f.calls.sets[0].st, 'down');
+  assert.match(f.calls.sets[0].key, /^agmsgd\.seat\.test-alice-[0-9a-f]{8}$/);
+  assert.match(f.calls.sets[0].reason, /messaging_destination_missing\); messages are stored but not delivered$/);
+  assert.equal(f.calls.sets[0].recovery, 'run /agmsg actas alice in that session');
+  assert.equal(f.calls.sends.length, 0);
+  // actas (or the self-repair) records a destination that answers.
+  f.state.record = {};
+  f.state.minutes = 12; await f.channel.pollOnce();
+  assert.equal(seatBrief(f.channel).state, 'addressable');
+  assert.ok(f.calls.clears.length >= 1);
 });
 
 test('a seat whose hook could not publish a destination is reported with that reason, and the record is read from disk', async (t) => {
@@ -611,7 +645,7 @@ test('seat state lives in memory: polling writes nothing to install.db and the s
   await channel.stop();
 });
 
-test('a seat that left the roster is marked unaddressable, not deleted, and a skipped team row goes when its team is readable again', async (t) => {
+test('a seat that left the roster (left or renamed) is dropped, not kept under its old name, and a skipped team row goes when its team is readable again', async (t) => {
   const { state } = channelFixture(t);
   let roster = { state: 'ok', seats: state.options.listSeats().seats, skipped: [] };
   const channel = createClaudeCodeQueueChannel({
@@ -621,7 +655,7 @@ test('a seat that left the roster is marked unaddressable, not deleted, and a sk
   assert.equal(seatBrief(channel, JSON.stringify(['test', 'alice'])).state, 'addressable');
   roster = { state: 'ok', seats: [], skipped: [{ team: 'broken', reason: 'team_roster_unreadable' }] };
   await channel.pollOnce();
-  assert.equal(seatBrief(channel, JSON.stringify(['test', 'alice'])).reason, 'seat_registration_missing');
+  assert.equal(seatBrief(channel, JSON.stringify(['test', 'alice'])), undefined);
   assert.equal(seatBrief(channel, JSON.stringify(['broken', ''])).reason, 'team_roster_unreadable');
   roster = { state: 'ok', seats: [], skipped: [] };
   await channel.pollOnce();
@@ -776,4 +810,91 @@ test('a cached pid that cannot be checked is unknown: the seat is degraded, not 
   const seat = f.channel.seats().seats[0];
   assert.notEqual(seat.reason, 'session_ended');
   assert.equal(seat.state, 'unaddressable');
+});
+
+// --- #2039: Windows, a named pipe that changed under a live session ---
+
+// On Windows the preflight cannot see a pipe without connecting, so a gone
+// pipe shows only as ENOENT on the send. Model that: every pipe "exists" to
+// socketAlive, and the send fails for the recorded one.
+function windowsPipeFixture(t, lookup) {
+  const calls = { sends: [], lookups: 0, args: null };
+  const { db, state } = channelFixture(t, 'win32');
+  state.socket = '\\\\.\\pipe\\LOCAL\\cc-msg-old';
+  state.record = { messaging_token: 'tok-1', claude_config_dir: '/c/Users/me/.claude' };
+  state.minutes = 0;
+  const live = '\\\\.\\pipe\\LOCAL\\cc-msg-new';
+  const channel = createClaudeCodeQueueChannel({
+    ...state.options,
+    now: () => Date.UTC(2026, 10, 25) + state.minutes * 60_000,
+    socketAlive: () => ({ state: 'ok' }),
+    lookupSession: async (args) => { calls.lookups += 1; calls.args = args; return lookup(live); },
+    send: async (args) => {
+      calls.sends.push(args.socketPath);
+      return args.socketPath === live ? { state: 'sent' } : { state: 'failed', reason: 'socket_error:ENOENT' };
+    },
+    downSet: () => true,
+    downClear: () => true,
+  });
+  return { db, state, calls, channel, live };
+}
+
+test('Windows: after the recorded pipe answers ENOENT, the live pipe of the same session is found and used', async (t) => {
+  const { channel, calls, live } = windowsPipeFixture(t, (socket) => ({ state: 'found', socket, pid: 9 }));
+  await channel.pollOnce();
+  assert.deepEqual(calls.sends, ['\\\\.\\pipe\\LOCAL\\cc-msg-old']);
+  assert.equal(calls.lookups, 0);
+  await channel.pollOnce();
+  assert.deepEqual(calls.sends, ['\\\\.\\pipe\\LOCAL\\cc-msg-old', live]);
+  assert.deepEqual(calls.args, { configDir: 'C:/Users/me/.claude', sessionId: 'sess-1', platform: 'win32' });
+  assert.deepEqual(seatBrief(channel), { state: 'addressable', reason: 'socket_from_sessions_file' });
+  await channel.stop();
+});
+
+test('Windows: a pipe known to be gone is dialed at most once a minute while no live pipe is found', async (t) => {
+  const { db, state, channel, calls } = windowsPipeFixture(t, () => ({ state: 'unknown', reason: 'sessions_dir_unreadable' }));
+  await channel.pollOnce();
+  for (const minutes of [0, 0.25, 0.5, 0.75]) { state.minutes = minutes; state.sequence += 1; await channel.pollOnce(); }
+  assert.equal(calls.sends.length, 1);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM beta_claude_queue').get().n, 1);
+  assert.deepEqual(seatBrief(channel), { state: 'unaddressable', reason: 'messaging_socket_missing' });
+  state.minutes = 1; await channel.pollOnce();
+  assert.equal(calls.sends.length, 2);
+  // A new record path is tried again at once.
+  state.socket = '\\\\.\\pipe\\LOCAL\\cc-msg-renewed';
+  await channel.pollOnce();
+  assert.equal(calls.sends.at(-1), '\\\\.\\pipe\\LOCAL\\cc-msg-renewed');
+  await channel.stop();
+});
+
+test('Windows: when the sessions file lists the same pipe name again, it is dialed again', async (t) => {
+  const { state, channel, calls } = windowsPipeFixture(t, () => ({ state: 'found', socket: '\\\\.\\pipe\\LOCAL\\cc-msg-old', pid: 9 }));
+  await channel.pollOnce();
+  state.sequence += 1;
+  await channel.pollOnce();
+  assert.deepEqual(calls.sends, ['\\\\.\\pipe\\LOCAL\\cc-msg-old', '\\\\.\\pipe\\LOCAL\\cc-msg-old']);
+  assert.equal(calls.lookups, 1);
+  await channel.stop();
+});
+
+test('Windows: a pipe that comes back under the same name is used again within a minute, even with no readable sessions file', async (t) => {
+  const { state, channel, calls } = windowsPipeFixture(t, () => ({ state: 'unknown', reason: 'sessions_dir_missing' }));
+  let first = true;
+  const revived = createClaudeCodeQueueChannel({
+    ...state.options,
+    now: () => Date.UTC(2026, 10, 25) + state.minutes * 60_000,
+    socketAlive: () => ({ state: 'ok' }),
+    lookupSession: async () => ({ state: 'unknown', reason: 'sessions_dir_missing' }),
+    send: async (args) => { calls.sends.push(args.socketPath); if (first) { first = false; return { state: 'failed', reason: 'socket_error:ENOENT' }; } return { state: 'sent' }; },
+    downSet: () => true,
+    downClear: () => true,
+  });
+  await channel.stop();
+  await revived.pollOnce();
+  state.minutes = 0.5; await revived.pollOnce();
+  assert.equal(calls.sends.length, 1);
+  state.minutes = 1; await revived.pollOnce();
+  assert.deepEqual(calls.sends, ['\\\\.\\pipe\\LOCAL\\cc-msg-old', '\\\\.\\pipe\\LOCAL\\cc-msg-old']);
+  assert.deepEqual(seatBrief(revived), { state: 'addressable', reason: '' });
+  await revived.stop();
 });

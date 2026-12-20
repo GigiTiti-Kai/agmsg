@@ -66,7 +66,118 @@ cleanup_sync_engines() {
   return "$cleanup_status"
 }
 
+# The #1941 tests below run a launcher in a session of its own, started with perl's
+# setsid (the same tool remote.sh itself uses on macOS): the launcher is its own
+# session and process-group leader, so signalling its group reaches exactly what it
+# started. There is no bash job control, no trap and no control subshell here: an
+# earlier version had those, and one ubuntu run of it spun a shell at 100% CPU for
+# the 30-minute job limit.
+#
+# A pid is NOT safe to signal just because this shell started it: bash reaps a
+# finished child on SIGCHLD, after which the number can belong to anybody. So every
+# signal is preceded by a check that the group is still the launcher's -- some live
+# process whose group id is the launcher's pid carries this test's nonce -- and a
+# group that has been signalled is not signalled again.
+_perl_for_1941() {
+  command -v perl >/dev/null 2>&1 && return 0
+  # CI must have it: a skip there would turn the guarantee into a green no-op.
+  [ -z "${CI:-}" ] || { echo "#1941: perl is required in CI to give the launcher a session of its own" >&2; return 1; }
+  skip "#1941: needs perl to give the launcher a session of its own"
+}
+
+# Is the launcher's group still alive and ours? (a nonce-carrying member in group $_C1941)
+_launcher_group_alive_1941() {
+  [ -n "${_C1941:-}" ] || return 1
+  ps -axo pgid=,command= 2>/dev/null \
+    | awk -v g="$_C1941" -v n="$_N1941" '$1 == g && index($0, n) && !/awk/ { found = 1 } END { exit found ? 0 : 1 }'
+}
+
+_start_1941_launcher() {
+  _N1941="agmsg-1941-$$-$RANDOM"
+  _S1941=""
+  local dir="$TEST_SKILL_DIR"
+  # The sleeper is a shell of its own so that it carries the nonce too, and a
+  # leak of it is visible to _count_1941_survivors. The command after the
+  # sleep keeps bash from replacing itself with the sleep. $3 is created once
+  # `sync start` has returned successfully: that is the moment #1941's trigger
+  # reaps the group (the command that started the engine has ended), and the
+  # engine's pidfile alone appears earlier, before the engine has left the
+  # group. The marker is named after this run's nonce, so no earlier run's
+  # marker can stand in for it.
+  _M1941="$dir/1941.started.$_N1941"
+  perl -MPOSIX -e 'POSIX::setsid() or die "setsid: $!"; exec @ARGV' \
+    bash -c 'bash "$1" sync start testteam && : > "$3"; bash -c "sleep 120; : \"\$1\"" sleeper "$2" & wait' \
+    launcher "$SCRIPTS/remote.sh" "$_N1941" "$_M1941" &
+  _C1941=$!
+  # Until perl has called setsid the launcher is still in this shell's group, and
+  # signalling "its" group would reach nothing (or worse). Wait for it to lead a
+  # group of its own -- bounded in wall-clock time, not in loop counts -- and treat
+  # anything else as a failure.
+  local began=$SECONDS
+  while [ "$SECONDS" -lt $((began + 5)) ]; do
+    [ "$(ps -o pgid= -p "$_C1941" 2>/dev/null | tr -d ' ')" = "$_C1941" ] && break
+    sleep 0.02
+  done
+  if [ "$(ps -o pgid= -p "$_C1941" 2>/dev/null | tr -d ' ')" != "$_C1941" ]; then
+    # Not separated: clean up what is certainly ours (its argv carries the nonce)
+    # as a single process, never as a group.
+    if ps -o command= -p "$_C1941" 2>/dev/null | grep -qF -- "$_N1941"; then
+      kill -TERM "$_C1941" 2>/dev/null || true
+    fi
+    wait "$_C1941" 2>/dev/null || true
+    _C1941=""
+    echo "#1941: the launcher did not become the leader of its own group within 5 s" >&2
+    return 1
+  fi
+  echo "$_C1941" > "$dir/1941.launcher.pid"
+}
+
+# Signal the launcher's group once, and only while it is verifiably still ours.
+# Returns 0 only when a signal was actually sent; 1 when the group was not
+# verifiably the launcher's (nothing sent), 2 when the signal itself failed. The
+# token is spent either way, so a second call does nothing. Cleanup paths ignore
+# the result (best effort); the main test requires it.
+_signal_1941_group() {
+  [ -n "${_C1941:-}" ] && [ -z "${_S1941:-}" ] || return 1
+  _S1941=1
+  _launcher_group_alive_1941 || return 1
+  kill -TERM -- "-$_C1941" 2>/dev/null || return 2
+  return 0
+}
+
+_reap_1941_launcher() {
+  [ -n "${_C1941:-}" ] || return 0
+  local began=$SECONDS
+  _signal_1941_group || true
+  wait "$_C1941" 2>/dev/null || true
+  _C1941=""
+  _R1941=$((SECONDS - began))
+}
+
+# The bystander of the "never signals a group that is not the launcher's" test: it
+# carries a nonce of its own, is registered before anything can fail, and is only
+# ever signalled after its argv is seen to carry that nonce.
+_reap_bystander_1941() {
+  [ -n "${_V1941:-}" ] || return 0
+  # The bystander leads a group of its own and its shell waits on a child, so the
+  # whole group goes -- but only while some live member of that group carries the
+  # bystander's nonce (the same proof as for the launcher's group).
+  if ps -axo pgid=,command= 2>/dev/null \
+       | awk -v g="$_V1941" -v n="$_VN1941" '$1 == g && index($0, n) && !/awk/ { found = 1 } END { exit found ? 0 : 1 }'; then
+    kill -TERM -- "-$_V1941" 2>/dev/null || true
+  fi
+  wait "$_V1941" 2>/dev/null || true
+  _V1941=""
+}
+
+# How many processes still carry the launcher's nonce in their arguments.
+_count_1941_survivors() {
+  ps -axo command= | awk -v n="$_N1941" 'index($0, n) && !/awk/ { c++ } END { print c + 0 }'
+}
+
 teardown() {
+  _reap_1941_launcher
+  _reap_bystander_1941
   kill "$MOCK_SERVER_PID" 2>/dev/null || true
   wait "$MOCK_SERVER_PID" 2>/dev/null || true
   if [ -n "${MOCK_SERVER_B_PID:-}" ]; then
@@ -167,12 +278,9 @@ skip_if_no_age() {
 @test "connect --e2ee: an address the plaintext check would refuse is accepted, since e2ee seals the body before it leaves" {
   skip_if_no_age
   # Same address as the control above. Without --e2ee this fails validation
-  # before ever reaching the network. The promise in the refusal text itself
-  # ("connect with --e2ee so the contents are sealed before they leave this
-  # machine") is that --e2ee is an independent way to satisfy this, not
-  # something layered on top of an address that already passed -- so under
-  # --e2ee this must get past the check and fail at the network instead, for
-  # an unrelated reason (nothing listens on 0.0.0.0:1), never for the address.
+  # before ever reaching the network. Under --e2ee it must get past the check
+  # and fail at the network instead, for an unrelated reason (nothing listens
+  # on 0.0.0.0:1), never for the address (#1019).
   run bash "$SCRIPTS/remote.sh" connect --endpoint "http://0.0.0.0:1" --e2ee testteam
   [ "$status" -ne 0 ]
   refute grep -qF 'must be https://' <<<"$output"
@@ -211,12 +319,12 @@ _binding_field() {  # $1 = team, $2 = json path under remote_binding
   # the team (and losing its local history).
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
   [ "$status" -eq 0 ]
-  [[ "$output" == *"adopting that registration"* ]]
+  grep -Fq "adopting that registration" <<<"$output"
   [ -n "$(_binding_field testteam server_instance_id)" ]
   [ "$(_binding_field testteam remote_team_name)" = "testteam" ]
 }
 
-@test "connect: refuses to re-anchor a binding to a different server instance" {
+@test "connect: re-attaches to a rebuilt server at the same address and says so (#2035)" {
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
   [ "$status" -eq 0 ]
   local anchored
@@ -249,23 +357,47 @@ _binding_field() {  # $1 = team, $2 = json path under remote_binding
   echo "DIAG(#1176) pre-reconnect: sync engine log tail:"
   { tail -n 20 "$TEST_SKILL_DIR/run/remote-sync.testteam.log" 2>&1 | sed 's/^/DIAG(#1176)   /'; } || true
 
+  local log="$TEST_SKILL_DIR/run/remote-sync.testteam.log" before
+  before="$(wc -l < "$log" 2>/dev/null || echo 0)"
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
   echo "DIAG(#1176) reconnect: status=$status output=$output"
-  [ "$status" -ne 0 ]
-  [[ "$output" == *"Refusing to re-anchor"* ]]
-  # The binding still points at the server it was made against.
-  [ "$(_binding_field testteam server_instance_id)" = "$anchored" ]
-
-  # And the way out the refusal names has to WORK. disconnect drops the claim
-  # on the old anchor; the connect after it must get through, not land back on
-  # the same refusal. A refusal with no reachable next state is the defect this
-  # whole change exists to remove.
-  run bash "$SCRIPTS/remote.sh" disconnect testteam
   [ "$status" -eq 0 ]
-  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
-  [ "$status" -eq 0 ]
-  [[ "$output" != *"Refusing to re-anchor"* ]]
+  grep -Fq "now answers as server instance" <<<"$output"
+  grep -Fq "was bound to $anchored" <<<"$output"
+  refute grep -Fq "Refusing" <<<"$output"
+  # The binding moved to the server answering now.
   [ "$(_binding_field testteam server_instance_id)" != "$anchored" ]
+  [ -n "$(_binding_field testteam server_instance_id)" ]
+  # And sync runs against it: the engine restarts on the new instance and a
+  # cycle succeeds there, starting from that instance's own cursor.
+  local waited=0
+  until tail -n +"$((before + 1))" "$log" | grep -q '"event":"read-state.applied"'; do
+    [ "$waited" -lt 150 ] || break
+    sleep 0.2; waited=$((waited + 1))
+  done
+  run bash "$SCRIPTS/remote.sh" status testteam
+  [ "$status" -eq 0 ]
+  grep -Fq "engine running" <<<"$output"
+  grep -Fq "last successful sync" <<<"$output"
+  # The roster went to the new instance: pushed and acknowledged there, from
+  # that instance's first sequence.
+  tail -n +"$((before + 1))" "$log" | grep -q '"event":"push.ack","acks":\[{"id":"[^"]*","server_seq":"1"'
+}
+
+@test "connect: an encrypted team is not re-attached to a rebuilt server, and nothing is written (#2035, #2037)" {
+  skip_if_no_age
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --e2ee testteam
+  [ "$status" -eq 0 ]
+  local anchored
+  anchored="$(_binding_field testteam server_instance_id)"
+  run curl -sS "$ENDPOINT/_test/rotate-server-id"
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --e2ee testteam
+  [ "$status" -ne 0 ]
+  grep -Fq "cannot be re-attached to a new server instance yet" <<<"$output"
+  grep -Fq "issues/2037" <<<"$output"
+  grep -Fq "remote.sh connect --endpoint <the same endpoint> --e2ee 'testteam'" <<<"$output"
+  [ "$(_binding_field testteam server_instance_id)" = "$anchored" ]
 }
 
 @test "connect: a repeat run cannot restate the registered cipher profile" {
@@ -420,6 +552,7 @@ _binding_field() {  # $1 = team, $2 = json path under remote_binding
   grep -Fq "is now server instance 018f3f7e-2222-7000-8000-0000000000ff" <<<"$output"
   grep -Fq "bound to $anchored" <<<"$output"
   grep -Fq "Refusing to re-anchor" <<<"$output"
+  grep -Fq "remote.sh disconnect 'testteam', then remote.sh connect --endpoint <the new endpoint> 'testteam'" <<<"$output"
   # And nothing was written: the binding still names the verified address.
   [ "$(_binding_field testteam endpoint)" = "$ENDPOINT" ]
   [ "$(_binding_field testteam server_instance_id)" = "$anchored" ]
@@ -649,7 +782,7 @@ _capability_endpoint() {
   local cap; cap="$(_capability_endpoint)"
   bash "$SCRIPTS/remote.sh" connect --endpoint "$cap" testteam
   curl -sS "$ENDPOINT/_test/rotate-server-id" >/dev/null
-  assert_no_capability "Refusing to re-anchor" \
+  assert_no_capability "now answers as server instance" \
     bash "$SCRIPTS/remote.sh" connect --endpoint "$cap" testteam
 }
 
@@ -658,7 +791,7 @@ _capability_endpoint() {
   bash "$SCRIPTS/remote.sh" connect --endpoint "$cap" testteam
   curl -sS --get --data-urlencode "from=testteam" --data-urlencode "to=someone-elses" \
     "$ENDPOINT/_test/rename-team" >/dev/null
-  assert_no_capability "not this team's" \
+  assert_no_capability "under the name 'someone-elses'" \
     bash "$SCRIPTS/remote.sh" connect --endpoint "$cap" testteam
 }
 
@@ -668,7 +801,7 @@ _capability_endpoint() {
   local cfg="$TEST_SKILL_DIR/teams/testteam/config.json" updated
   updated="$(sqlite_mem "SELECT json_set(CAST(readfile('$(rf "$cfg")') AS TEXT), '\$.agents.intruder', json_object('member_id', '018f3f7e-9999-7000-8000-00000000cafe'));")"
   printf '%s' "$updated" > "$cfg"
-  assert_no_capability "roster is not this team's" \
+  assert_no_capability "differs from this team's roster" \
     bash "$SCRIPTS/remote.sh" connect --endpoint "$cap" testteam
 }
 
@@ -692,22 +825,185 @@ _capability_endpoint() {
   [ "$(_remote_endpoint_display 'https://host/a@b/c')" = "https://host" ]
 }
 
-@test "connect: refuses to adopt a registration whose roster is not this team's" {
+@test "connect: a member the server does not list is reported and connect continues (#2035)" {
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
   [ "$status" -eq 0 ]
 
   # Give the local team a member the server's registration does not have. The
-  # team_id still matches, so only the roster check can tell these apart --
-  # and adopting on a name match alone would be the bug.
+  # team_id still matches, so the member ids are what
+  # say how the two lists differ, and the difference is reported, not refused.
   local cfg="$TEST_SKILL_DIR/teams/testteam/config.json"
   local updated
   updated="$(sqlite_mem "SELECT json_set(CAST(readfile('$(rf "$cfg")') AS TEXT), '\$.agents.intruder', json_object('member_id', '018f3f7e-9999-7000-8000-00000000dead'));")"
   printf '%s' "$updated" > "$cfg"
 
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
-  [ "$status" -ne 0 ]
-  [[ "$output" == *"roster is not this team's"* ]]
-  [[ "$output" == *"real conflict"* ]]
+  [ "$status" -eq 0 ]
+  grep -Fq "differs from this team's roster (1 in both; 1 only here, joined after the registration; 0 on the server that left this team; 0 on the server with no record here)" <<<"$output"
+  grep -Fq "adopting that registration" <<<"$output"
+  refute grep -Fq "is on the server's list" <<<"$output"
+}
+
+# The server's member list stays at the roster the team registered with; later
+# joins and leaves travel in the roster journal. A team whose roster changed
+# after connecting must still be able to adopt its own registration (#2030).
+# These tests write the roster journal by hand and then connect again. The
+# first connect starts a sync engine, and its cycles append roster_synced
+# records to that same journal, so a cycle that lands between the edit and
+# the second connect rewrites the evidence under test (a slow macOS runner
+# saw an emptied journal vouch for the registration). Stop it first.
+_connect_then_stop_engine() {
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  bash "$SCRIPTS/remote.sh" sync stop testteam >/dev/null
+}
+
+_journal_for_registration() {
+  local team_id="$1" server_instance="$2" journal="$TEST_SKILL_DIR/teams/testteam/roster.jsonl" mid
+  : > "$journal"
+  printf '{"type":"roster_synced","server_seq":"1","server_instance_id":"%s","remote_team_id":"%s"}\n' "$server_instance" "$team_id" >> "$journal"
+  for mid in $(curl -sS -H 'Agmsg-Protocol-Version: 1' -H "Agmsg-Team-ID: $team_id" "$ENDPOINT/v1/members" | jq -r '.members[].member_id'); do
+    printf '{"type":"member_joined","member_id":"%s","name":"x"}\n' "$mid" >> "$journal"
+  done
+}
+
+@test "connect: adopts its own registration after the roster changed, when the journal shows it synced there (#2030)" {
+  _connect_then_stop_engine
+  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json" team_id instance updated
+  team_id="$(jq -r '.team_id' "$cfg")"
+  instance="$(curl -sS -H 'Agmsg-Protocol-Version: 1' -H "Agmsg-Team-ID: $team_id" "$ENDPOINT/v1/capabilities" | jq -r '.server_instance_id')"
+  [ -n "$instance" ] && [ "$instance" != null ]
+  _journal_for_registration "$team_id" "$instance"
+  # A member joined after connecting: the server's list no longer matches.
+  updated="$(sqlite_mem "SELECT json_set(CAST(readfile('$(rf "$cfg")') AS TEXT), '\$.agents.newcomer', json_object('member_id', '018f3f7e-9999-7000-8000-00000000beef'));")"
+  printf '%s' "$updated" > "$cfg"
+
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  grep -Fq "is an earlier state of this team's roster" <<<"$output"
+}
+
+@test "connect: a journal that synced to another server instance is not taken as proof; the drift is reported (#2030, #2035)" {
+  _connect_then_stop_engine
+  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json" team_id updated
+  team_id="$(jq -r '.team_id' "$cfg")"
+  _journal_for_registration "$team_id" "00000000-0000-7000-8000-000000000000"
+  updated="$(sqlite_mem "SELECT json_set(CAST(readfile('$(rf "$cfg")') AS TEXT), '\$.agents.newcomer', json_object('member_id', '018f3f7e-9999-7000-8000-00000000beef'));")"
+  printf '%s' "$updated" > "$cfg"
+
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  refute grep -Fq "is an earlier state of this team's roster" <<<"$output"
+  grep -Fq "1 only here, joined after the registration" <<<"$output"
+}
+
+@test "connect: a journal with no join for a server member is not taken as proof; the drift is reported (#2030, #2035)" {
+  _connect_then_stop_engine
+  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json" team_id instance journal
+  team_id="$(jq -r '.team_id' "$cfg")"
+  instance="$(curl -sS -H 'Agmsg-Protocol-Version: 1' -H "Agmsg-Team-ID: $team_id" "$ENDPOINT/v1/capabilities" | jq -r '.server_instance_id')"
+  journal="$TEST_SKILL_DIR/teams/testteam/roster.jsonl"
+  # Synced to this registration, but no member the server lists ever joined here.
+  printf '{"type":"roster_synced","server_seq":"1","server_instance_id":"%s","remote_team_id":"%s"}\n' "$instance" "$team_id" > "$journal"
+  local updated
+  updated="$(sqlite_mem "SELECT json_set(CAST(readfile('$(rf "$cfg")') AS TEXT), '\$.agents.newcomer', json_object('member_id', '018f3f7e-9999-7000-8000-00000000beef'));")"
+  printf '%s' "$updated" > "$cfg"
+
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  refute grep -Fq "is an earlier state of this team's roster" <<<"$output"
+  grep -Fq "1 only here, joined after the registration" <<<"$output"
+}
+
+@test "connect: a join entry with no member id is not taken as proof; the drift is reported (#2030, #2035)" {
+  _connect_then_stop_engine
+  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json" team_id instance journal updated
+  team_id="$(jq -r '.team_id' "$cfg")"
+  instance="$(curl -sS -H 'Agmsg-Protocol-Version: 1' -H "Agmsg-Team-ID: $team_id" "$ENDPOINT/v1/capabilities" | jq -r '.server_instance_id')"
+  journal="$TEST_SKILL_DIR/teams/testteam/roster.jsonl"
+  # The sync is recorded, but the only join lacks a member id: in SQL a NULL in
+  # a NOT IN list makes the test unknown, which once let every member through.
+  printf '{"type":"roster_synced","server_seq":"1","server_instance_id":"%s","remote_team_id":"%s"}\n{"type":"member_joined","name":"x"}\n' "$instance" "$team_id" > "$journal"
+  updated="$(sqlite_mem "SELECT json_set(CAST(readfile('$(rf "$cfg")') AS TEXT), '\$.agents.newcomer', json_object('member_id', '018f3f7e-9999-7000-8000-00000000beef'));")"
+  printf '%s' "$updated" > "$cfg"
+
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  refute grep -Fq "is an earlier state of this team's roster" <<<"$output"
+  grep -Fq "1 only here, joined after the registration" <<<"$output"
+}
+
+# Drift is reported by member id, and connect continues (#2035).
+_drop_local_member() {
+  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json" updated
+  updated="$(sqlite_mem "SELECT json_remove(CAST(readfile('$(rf "$cfg")') AS TEXT), '\$.agents.$1');")"
+  printf '%s' "$updated" > "$cfg"
+}
+
+@test "connect: a server member this team's journal records as left is reported as left (#2035)" {
+  _connect_then_stop_engine
+  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json" mid
+  mid="$(jq -r '.agents.alice.member_id' "$cfg")"
+  [ -n "$mid" ] && [ "$mid" != null ]
+  printf '{"type":"member_left","member_id":"%s","name":"alice"}\n' "$mid" > "$TEST_SKILL_DIR/teams/testteam/roster.jsonl"
+  bash "$SCRIPTS/join.sh" testteam bob claude-code /tmp/project-b
+  _drop_local_member alice
+
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  grep -Fq "(0 in both; 1 only here, joined after the registration; 1 on the server that left this team; 0 on the server with no record here)" <<<"$output"
+}
+
+@test "connect: a plain team that shares no member with the registration is reported with the command to stop (#2035)" {
+  _connect_then_stop_engine
+  bash "$SCRIPTS/join.sh" testteam bob claude-code /tmp/project-b
+  _drop_local_member alice
+  # No journal to vouch for the registration (lost, or a different team).
+  : > "$TEST_SKILL_DIR/teams/testteam/roster.jsonl"
+
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  grep -Fq "0 on the server that left this team; 1 on the server with no record here" <<<"$output"
+  grep -Fq "no member of team 'testteam' is on the server's list for this team id" <<<"$output"
+  grep -Fq "remote.sh disconnect 'testteam'" <<<"$output"
+}
+
+@test "connect: an unreadable roster journal is named, and the drift and the stop command are still printed (#2035)" {
+  _connect_then_stop_engine
+  bash "$SCRIPTS/join.sh" testteam bob claude-code /tmp/project-b
+  _drop_local_member alice
+  printf '{not json\n' > "$TEST_SKILL_DIR/teams/testteam/roster.jsonl"
+
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  grep -Fq "(0 in both; 1 only here, joined after the registration; 1 on the server and not here)" <<<"$output"
+  grep -Fq "roster journal ($TEST_SKILL_DIR/teams/testteam/roster.jsonl) could not be read" <<<"$output"
+  grep -Fq "remote.sh disconnect 'testteam'" <<<"$output"
+}
+
+@test "connect: a renamed member keeps its id and is not reported as drift (#2035)" {
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json" updated
+  # Same member id under a new name: the server still lists it as alice.
+  updated="$(sqlite_mem "SELECT json_set(json_remove(j, '\$.agents.alice'), '\$.agents.alicia', json_extract(j, '\$.agents.alice')) FROM (SELECT CAST(readfile('$(rf "$cfg")') AS TEXT) AS j);")"
+  printf '%s' "$updated" > "$cfg"
+
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  refute grep -Fq "differs from this team's roster" <<<"$output"
+}
+
+@test "connect: a different team name on the registration is reported and connect continues (#2035)" {
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  curl -sS --get --data-urlencode "from=testteam" --data-urlencode "to=other-name" \
+    "$ENDPOINT/_test/rename-team" >/dev/null
+
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  grep -Fq "under the name 'other-name'; this team is 'testteam'. The team id matches, so continuing." <<<"$output"
+  grep -Fq "adopting that registration" <<<"$output"
 }
 
 @test "connect: the capability path never reaches the terminal" {
@@ -1062,6 +1358,27 @@ _capability_endpoint() {
     "$TEST_SKILL_DIR/run/remote-sync.testteam.cycles.json"
 }
 
+@test "set-endpoint: an age-v1 team may move to an address outside the plaintext allowlist, decided by its own binding (#1019)" {
+  skip_if_no_age
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --e2ee testteam
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" set-endpoint --endpoint "http://0.0.0.0:$MOCK_PORT" testteam
+  [ "$status" -eq 0 ]
+  refute grep -qF 'must be https://' <<<"$output"
+  [ "$(_binding_field testteam endpoint)" = "http://0.0.0.0:$MOCK_PORT" ]
+}
+
+@test "set-endpoint: a plaintext team is still refused a move to an address outside the allowlist" {
+  MOCK_TEAM_CIPHER_PROFILE=none
+  restart_mock_server
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" set-endpoint --endpoint "http://0.0.0.0:$MOCK_PORT" testteam
+  [ "$status" -ne 0 ]
+  grep -qF 'must be https://' <<<"$output"
+  [ "$(_binding_field testteam endpoint)" = "$ENDPOINT" ]
+}
+
 @test "connect defaults to plain even when the team already has a key" {
   skip_if_no_age
   bash "$SCRIPTS/key.sh" generate testteam
@@ -1097,6 +1414,122 @@ _capability_endpoint() {
   # per-team one; connect exits non-zero if that migration fails.
   run find "$TEST_SKILL_DIR" -path '*teams/testteam/messages.db'
   [ -n "$output" ]
+}
+
+@test "sync engine outlives the process group of the command that started it (#1941)" {
+  # Native Windows process groups/signals do not map onto POSIX the way this
+  # test needs (same reason skip_on_windows exists elsewhere); the fix's
+  # Git-Bash fallback is deliberately the unchanged prior behavior there, so
+  # there is nothing to prove on that platform anyway.
+  skip_on_windows "#1941: no setsid/perl fallback claimed on native Windows"
+  bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  local pidfile="$SCRIPTS/../run/remote-sync.testteam.pid"
+  wait_for_file "$pidfile"
+  bash "$SCRIPTS/remote.sh" sync stop testteam
+  wait_for_missing "$pidfile"
+
+  # Stand in for a command (a Codex shell tool call, #1941's own trigger)
+  # that runs in its own process group and is reaped as a whole group when
+  # it ends. The launcher gets its group from perl's setsid (see
+  # _start_1941_launcher): that is only how this TEST gives it a process group
+  # of its own, portably (there is no setsid binary on macOS); it is not the
+  # fix under test (scripts/remote.sh's own setsid/perl use).
+  #
+  # The launcher stays alive (it sleeps after `sync start` returns) and carries
+  # a nonce in its arguments, so the group that is signalled below is one this
+  # test can prove is its own. A group id taken from a process that has already
+  # exited can be reused by anybody on a shared machine.
+  _perl_for_1941
+  _start_1941_launcher
+  local nonce="$_N1941"
+  wait_for_file "$TEST_SKILL_DIR/1941.launcher.pid"
+  local launcher_pid
+  launcher_pid="$(cat "$TEST_SKILL_DIR/1941.launcher.pid")"
+  wait_for_file "$pidfile"
+  # Signal only after `sync start` has returned successfully, as #1941's
+  # trigger does. The pidfile is written right after the fork, before setsid
+  # has run in the engine, so signalling on the pidfile alone could reach an
+  # engine that is still in the launcher's group: a test race, not the bug
+  # (ubuntu CI).
+  wait_for_file "$_M1941"
+  local engine_pid
+  engine_pid="$(cat "$pidfile")"
+
+  # Signal the launcher's group only after checking, immediately before, that
+  # its leader is still this test's own job: it is one of this shell's jobs, its
+  # group id is its own pid, and its arguments carry the nonce.
+  # On unfixed code the engine still carries that group (this is #1941's own
+  # repro), so sending it this signal is exactly what Codex ending the command
+  # would do. On fixed code nothing else is left in the group to catch it.
+  local leader
+  leader="$(ps -o pgid=,command= -p "$launcher_pid" 2>/dev/null)"
+  grep -qF -- "$nonce" <<<"$leader"
+  [ "$(awk '{print $1}' <<<"$leader")" = "$launcher_pid" ]
+  jobs -p | grep -qx "$launcher_pid"
+  _signal_1941_group || { echo "#1941: the launcher's group was not signalled (rc=$?)" >&2; return 1; }
+  _reap_1941_launcher
+  # the signal really reached the launcher's whole group (the sleeper carries the nonce)
+  [ "$_R1941" -lt 10 ]
+  [ "$(_count_1941_survivors)" = 0 ]
+  sleep 0.3
+  kill -0 "$engine_pid" 2>/dev/null
+  [ "$(cat "$pidfile")" = "$engine_pid" ]
+  bash "$SCRIPTS/remote.sh" sync stop testteam
+}
+
+@test "the #1941 launcher is reaped by teardown even when a check ends the test early" {
+  skip_on_windows "#1941: no process-group claim on native Windows"
+  # Start the launcher and stop at once, before it has had time to start its
+  # sleep and before anything has been recorded about it -- the earliest point
+  # a failing check could end the test. What teardown runs must leave nothing.
+  _perl_for_1941
+  _start_1941_launcher
+  _reap_1941_launcher
+  [ "$_R1941" -lt 10 ]
+  [ "$(_count_1941_survivors)" = 0 ]
+
+  # And again after the launcher has got as far as sleeping, which is the state
+  # a later failing check would leave behind.
+  _start_1941_launcher
+  wait_for_file "$TEST_SKILL_DIR/1941.launcher.pid"
+  local n=0
+  while [ "$(_count_1941_survivors)" -lt 2 ] && [ "$n" -lt 100 ]; do
+    n=$((n + 1))
+    sleep 0.1
+  done
+  [ "$(_count_1941_survivors)" -ge 1 ]
+  _reap_1941_launcher
+  [ "$_R1941" -lt 10 ]
+  [ "$(_count_1941_survivors)" = 0 ]
+
+  # And it is what teardown actually calls.
+  declare -f teardown | grep -q '_reap_1941_launcher'
+}
+
+@test "the #1941 cleanup never signals a group that is not verifiably the launcher's" {
+  _perl_for_1941
+  # A bystander that leads a group of its own, as a recycled launcher pid could.
+  # Its argv carries a nonce of its own and it is registered at once, so that
+  # teardown removes it whatever fails below.
+  _VN1941="agmsg-1941-bystander-$$-$RANDOM"
+  perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' bash -c 'sleep 30; : "$1"' bystander "$_VN1941" &
+  _V1941=$!
+  local victim="$_V1941" i=0
+  while [ "$(ps -o pgid= -p "$victim" 2>/dev/null | tr -d ' ')" != "$victim" ] && [ "$i" -lt 100 ]; do i=$((i + 1)); sleep 0.05; done
+  [ "$(ps -o pgid= -p "$victim" | tr -d ' ')" = "$victim" ]
+  # the launcher token points at the bystander's group, but the nonce is not its
+  _C1941="$victim"; _N1941="agmsg-1941-not-this-one-$RANDOM"; _S1941=""
+  run _signal_1941_group
+  [ "$status" -eq 1 ]
+  # the token is spent by the attempt as well, and the bystander is untouched
+  _signal_1941_group || true
+  [ "$_S1941" = 1 ]
+  kill -0 "$victim"
+  _C1941=""
+  # and the bystander cleanup takes its children with it
+  _reap_bystander_1941
+  sleep 0.3
+  [ "$(ps -axo pgid= 2>/dev/null | tr -d ' ' | grep -cx "$victim")" = 0 ]
 }
 
 @test "connect: starts a background sync engine that disconnect stops (Done-when 4)" {
@@ -1138,7 +1571,7 @@ _capability_endpoint() {
 
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
   [ "$status" -eq 0 ]
-  [[ "$output" == *"adopting that registration"* ]]
+  grep -Fq "adopting that registration" <<<"$output"
   # No POST was attempted: the announcement that precedes it is absent, and a
   # POST here would have been refused 409.
   [[ "$output" != *"Connecting team"* ]]
@@ -2081,6 +2514,61 @@ PY_BIND
   local cfg
   cfg="$TEST_SKILL_DIR/teams/encrypted/config.json"
   [ "$(sqlite_mem "SELECT json_extract(CAST(readfile('$(rf "$cfg")') AS TEXT), '\$.remote_binding.cipher_profile');")" = "age-v1" ]
+}
+
+@test "sync start: an age-v1 team that 1.9.3 stopped for its internet http address syncs again, with no set-endpoint (#1019)" {
+  skip_if_no_age
+  # The state 1.9.3 left behind: an age-v1 team connected (as 1.9.2 allowed)
+  # to an internet http:// address, its engine down, and the refusal as the
+  # last fatal in its log. Starting it again is enough.
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "http://0.0.0.0:$MOCK_PORT" --e2ee testteam
+  [ "$status" -eq 0 ]
+  bash "$SCRIPTS/remote.sh" sync stop testteam
+  printf '%s\n' '{"at":"2026-11-30T08:00:00.000Z","event":"fatal","message":"connected team endpoint is refused: it must be https://, or http:// to a private IP address. Move the team with `remote.sh set-endpoint --endpoint <url> <team>`."}' \
+    >> "$TEST_SKILL_DIR/run/remote-sync.testteam.log"
+  run bash "$SCRIPTS/remote.sh" status testteam
+  grep -qF 'last fatal: connected team endpoint is refused' <<<"$output"
+
+  run bash "$SCRIPTS/remote.sh" sync start testteam
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" status testteam
+  grep -qF 'engine running' <<<"$output"
+  refute grep -qF 'last fatal' <<<"$output"
+  [ "$(_binding_field testteam endpoint)" = "http://0.0.0.0:$MOCK_PORT" ]
+}
+
+@test "remote pull: without --e2ee an address outside the allowlist is refused before any request, and the refusal names --e2ee" {
+  MOCK_TEAM_CIPHER_PROFILE=age-v1
+  restart_mock_server
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "http://0.0.0.0:$MOCK_PORT" --team-id "$PULL_TEAM_ID" encrypted
+  [ "$status" -ne 0 ]
+  grep -qF 'must be https://' <<<"$output"
+  grep -qF -- '--e2ee' <<<"$output"
+  # Refused by the address, before the team snapshot: pull's own progress
+  # lines (the first is printed before the first request) never start.
+  refute grep -qF 'pulling encrypted' <<<"$output"
+}
+
+@test "remote pull --e2ee: an encrypted team is pulled from an address outside the plaintext allowlist" {
+  MOCK_TEAM_CIPHER_PROFILE=age-v1
+  restart_mock_server
+  run bash "$SCRIPTS/remote.sh" pull --e2ee --endpoint "http://0.0.0.0:$MOCK_PORT" --team-id "$PULL_TEAM_ID" encrypted
+  [ "$status" -eq 0 ]
+  refute grep -qF 'must be https://' <<<"$output"
+  local cfg="$TEST_SKILL_DIR/teams/encrypted/config.json"
+  [ "$(sqlite_mem "SELECT json_extract(CAST(readfile('$(rf "$cfg")') AS TEXT), '\$.remote_binding.cipher_profile');")" = "age-v1" ]
+  [ "$(_binding_field encrypted endpoint)" = "http://0.0.0.0:$MOCK_PORT" ]
+}
+
+@test "remote pull --e2ee: a team the server declares plaintext is refused after the snapshot, before any message is fetched" {
+  MOCK_TEAM_CIPHER_PROFILE=none
+  restart_mock_server
+  run bash "$SCRIPTS/remote.sh" pull --e2ee --endpoint "http://0.0.0.0:$MOCK_PORT" --team-id "$PULL_TEAM_ID" plainteam
+  [ "$status" -ne 0 ]
+  grep -qF "pull --e2ee: the server declares team 'plainteam' as not encrypted" <<<"$output"
+  # The snapshot was asked for (its progress line printed) and nothing after it.
+  grep -qF 'pulling plainteam' <<<"$output"
+  refute grep -qF 'fetching messages' <<<"$output"
 }
 
 @test "remote pull: a declared-sealed EMPTY team without the key does not start its engine" {

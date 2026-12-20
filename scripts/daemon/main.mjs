@@ -16,10 +16,17 @@ import { createControlServer } from "./control.mjs";
 import { captureWatchState, watchForDrift } from "./lifecycle.mjs";
 import { logLine, deliveryEvent, recordPollTimeout } from "./log.mjs";
 import { classify } from "./status.mjs";
+import { writeHeartbeat, clearHeartbeat } from './heartbeat.mjs';
 import { createCodexQueueChannel } from "./channels/codex-queue.mjs";
 import { ensureCodexChannelSchema } from "./channels/codex-queue-store.mjs";
 import { createClaudeCodeQueueChannel } from "./channels/claude-code-queue.mjs";
 import { ensureClaudeCodeChannelSchema } from "./channels/claude-code-queue-store.mjs";
+import { createTerminalPokeChannel } from "./channels/terminal-poke.mjs";
+import { ensureTerminalPokeChannelSchema } from "./channels/terminal-poke-store.mjs";
+import { createGrokQueueChannel } from "./channels/grok-queue.mjs";
+import { createCodexPaneFillChannel } from "./channels/codex-pane-fill.mjs";
+import { extendPathFromRecord } from "./tool-path.mjs";
+import { ensureGrokQueueChannelSchema } from "./channels/grok-queue-store.mjs";
 
 import { withDeadline, PollDeadlineError, CHANNEL_DEADLINE_MS, CYCLE_DEADLINE_MS, STOP_DEADLINE_MS } from './poll-deadline.mjs';
 
@@ -29,6 +36,8 @@ export async function prepareClaimWithCodexSchema(prepareClaim) {
   const prepared = await prepareClaim();
   ensureCodexChannelSchema(prepared.db);
   ensureClaudeCodeChannelSchema(prepared.db);
+  ensureTerminalPokeChannelSchema(prepared.db);
+  ensureGrokQueueChannelSchema(prepared.db);
   return prepared;
 }
 
@@ -77,6 +86,11 @@ export async function startup(db, { installRoot, expectedDesired, expectedOpGen,
       logLine(installRoot, `startup: bind failed for gen ${owned.gen}: ${error.message}`);
       return { ok: false, reason: `bind failed: ${error.message}`, db };
     }
+    // Before the first poll: every channel's child process (terminal-nudge.sh
+    // and the terminal drivers under it) inherits this PATH.
+    const toolPath = extendPathFromRecord(installRoot);
+    if (toolPath.added.length) logLine(installRoot, `startup: PATH += ${toolPath.added.join(":")} (recorded terminal CLI directories)`);
+    if (toolPath.error) logLine(installRoot, `startup: terminal CLI directories: ${toolPath.error}; PATH left as started`);
     markReady(db, owned.gen);
     logLine(installRoot, `startup: gen ${owned.gen} ready at ${owned.socket}`);
     return { ok: true, gen: owned.gen, controlHandle, db };
@@ -149,6 +163,8 @@ export async function pollCycle(db, installRoot, context, channelHooks) {
 // falls through to its generic "stopped" text).
 export async function gracefulStop(db, installRoot, gen, controlHandle, channelHooks, reason, { timeoutMs = STOP_DEADLINE_MS } = {}) {
   markStopping(db, gen);
+  try { clearHeartbeat(db, installRoot, gen); }
+  catch (error) { logLine(installRoot, `heartbeat: could not remove stopped owner's record: ${error.message}`); }
   for (const hook of channelHooks) {
     try {
       await withDeadline(() => hook.stop(), { timeoutMs, signal: null, reason: 'channel_stop_deadline' });
@@ -185,6 +201,11 @@ export async function main(db, { installRoot, manifest, manifestText, expectedDe
   let gen;
   let stopping = false;
   let timer;
+  let heartbeatSequence = 0;
+  const publishHeartbeat = () => {
+    try { writeHeartbeat(db, installRoot, { gen, expectedOpGen }, ++heartbeatSequence); }
+    catch (error) { logLine(installRoot, `heartbeat: could not record liveness: ${error.message}`); }
+  };
   const lifetime = new AbortController();
 
   async function doStop(reason) {
@@ -228,7 +249,7 @@ export async function main(db, { installRoot, manifest, manifestText, expectedDe
       // What the channels last observed about their seats. Held in memory, so
       // this is the only place it can be read.
       onSeats: async () => {
-        const out = { codex: { polled: false, seats: [] }, claude_code: { polled: false, seats: [] } };
+        const out = { codex: { polled: false, seats: [] }, claude_code: { polled: false, seats: [] }, terminal_poke: { polled: false, seats: [] }, grok_queue: { polled: false, seats: [] } };
         for (const hook of channelHooks) {
           if (typeof hook.seats !== 'function' || !out[hook.seatKind]) continue;
           out[hook.seatKind] = hook.seats();
@@ -251,9 +272,13 @@ export async function main(db, { installRoot, manifest, manifestText, expectedDe
   }
   gen = started.gen;
   controlHandle = started.controlHandle;
+  publishHeartbeat();
   channelHooks.push(...(createChannels ? createChannels({ db, installRoot, expectedOpGen }) : [
     createCodexQueueChannel({ db, installRoot, expectedOpGen }),
     createClaudeCodeQueueChannel({ db, installRoot, expectedOpGen }),
+    createTerminalPokeChannel({ db, installRoot, expectedOpGen }),
+    createGrokQueueChannel({ db, installRoot, expectedOpGen }),
+    createCodexPaneFillChannel({ installRoot }),
   ]));
 
   process.on("SIGTERM", () => doStop("normal"));
@@ -262,6 +287,7 @@ export async function main(db, { installRoot, manifest, manifestText, expectedDe
   let polling = false;
   timer = setInterval(async () => {
     if (stopping) return;
+    publishHeartbeat();
     if (polling) {
       deliveryEvent(message => logLine(installRoot, message), { event: 'poll_skipped', channel: 'daemon', reason: 'previous_cycle_running' });
       return;

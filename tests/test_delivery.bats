@@ -432,7 +432,13 @@ eperm_pid() {
     [[ "$output" == *"$TEST_PROJECT"* ]]
 }
 
-@test "delivery status: a Codex project with no hooks file reads as agmsgd-delivered only while agmsgd is on and its seats have destinations" {
+# 2026-11-20 decision (unification, no codex exception): run/delivery-choice
+# is the single source of truth for "mode: agmsgd" for every type, the
+# same helper watch.sh checks -- whether this project's Codex seats
+# actually have a destination recorded is no longer part of the MODE
+# decision (it used to gate it; that disagreed with watch.sh, which stops
+# on agmsgd desired-on alone regardless of any seat's registration state).
+@test "delivery status: a Codex project with no hooks file reads agmsgd once agmsgd is desired on, regardless of seat destinations" {
   export SKILL_DIR="$TEST_SKILL_DIR"
   bash "$SCRIPTS/join.sh" team alice codex "$TEST_PROJECT" >/dev/null
   run bash "$SCRIPTS/delivery.sh" status codex "$TEST_PROJECT"
@@ -448,18 +454,82 @@ eperm_pid() {
   esac
   sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE daemon_intent SET desired='on';
     UPDATE daemon_owner SET state='ready', executor_pid=$$, executor_boot_id='$boot', executor_started_at=strftime('%Y-%m-%dT%H:%M:%fZ','now');"
-  # agmsgd on, but alice has no recorded destination yet: unchanged.
+  # agmsgd on, no choice recorded, no destination for alice either: the
+  # no-choice fallback alone is enough.
   run bash "$SCRIPTS/delivery.sh" status codex "$TEST_PROJECT"
-  grep -q '^mode: off (unrecognized: no settings file found' <<<"$output"
-
-  source "$SCRIPTS/lib/role-session.sh"
-  agmsg_role_session_record team alice thread-1 "$TEST_PROJECT" codex "" "$TEST_PROJECT/codex-home"
-  run bash "$SCRIPTS/delivery.sh" status codex "$TEST_PROJECT"
-  [ "${output%%$'\n'*}" = "mode: agmsgd (agmsgd delivers to this project's Codex seats; no hooks file needed)" ]
+  [ "${output%%$'\n'*}" = "mode: agmsgd (agmsgd delivers directly to this project's seats that have a recorded destination; no Monitor is started)" ]
 
   sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE daemon_intent SET desired='off';"
   run bash "$SCRIPTS/delivery.sh" status codex "$TEST_PROJECT"
   grep -q '^mode: off (unrecognized: no settings file found' <<<"$output"
+}
+
+# review, 2026-11-20: `agmsg delivery agmsgd` for Codex installs the
+# monitor hooks file (delivery-cli.sh keeps it so a session that has not
+# yet moved to agmsgd still has something) -- status used to only even
+# attempt its own agmsgd/seats check while NO hooks file existed at all,
+# so once that hooks file was present (true right after choosing agmsgd)
+# it read "mode: monitor" forever and never "mode: agmsgd". The generic
+# delivery-choice check now runs upstream of Codex's own plug and
+# overrides it regardless of any hooks file.
+@test "delivery status: a Codex project reads agmsgd once it explicitly chose agmsgd, even with its monitor hooks file still installed" {
+  export SKILL_DIR="$TEST_SKILL_DIR"
+  bash "$SCRIPTS/join.sh" team alice codex "$TEST_PROJECT" >/dev/null
+  bash "$SCRIPTS/delivery.sh" set monitor codex "$TEST_PROJECT" >/dev/null
+  run bash "$SCRIPTS/delivery.sh" status codex "$TEST_PROJECT"
+  [ "${output%%$'\n'*}" = "mode: monitor" ]
+
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'codex\t%s\tagmsgd\n' "$(cd "$TEST_PROJECT" && pwd -P)" > "$TEST_SKILL_DIR/run/delivery-choice"
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" < "$SCRIPTS/daemon/schema.sql"
+  local boot
+  case "$(uname -s)" in
+    Darwin) boot="$(sysctl -n kern.bootsessionuuid)" ;;
+    Linux) boot="$(tr -d "[:space:]" < /proc/sys/kernel/random/boot_id 2>/dev/null || sed -n "s/^btime //p" /proc/stat)" ;;
+    *) skip 'POSIX beta executor evidence' ;;
+  esac
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE daemon_intent SET desired='on';
+    UPDATE daemon_owner SET state='ready', executor_pid=$$, executor_boot_id='$boot', executor_started_at=strftime('%Y-%m-%dT%H:%M:%fZ','now');"
+  run bash "$SCRIPTS/delivery.sh" status codex "$TEST_PROJECT"
+  [ "${output%%$'\n'*}" = "mode: agmsgd (agmsgd delivers directly to this project's seats that have a recorded destination; no Monitor is started)" ]
+}
+
+# review, 2026-11-20 -- a terminal-poke-only type (e.g. antigravity) is
+# agmsgd-reachable the same way claude-code/codex/grok-build are, just
+# through a different channel. `delivery.sh status` used to report nothing
+# but the generic "mode: off (unrecognized: ...)" for every type except
+# claude-code, even when agmsgd was already delivering to it via poke --
+# the one place a seat (or a template) reads to decide whether to keep
+# starting its own monitor.
+@test "delivery status: a terminal-poke-eligible type (antigravity) reads agmsgd once agmsgd is on and ready" {
+  mkdir -p "$TEST_SKILL_DIR/run"
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" < "$SCRIPTS/daemon/schema.sql"
+  local boot
+  case "$(uname -s)" in
+    Darwin) boot="$(sysctl -n kern.bootsessionuuid)" ;;
+    Linux) boot="$(tr -d "[:space:]" < /proc/sys/kernel/random/boot_id 2>/dev/null || sed -n "s/^btime //p" /proc/stat)" ;;
+    *) skip 'POSIX beta executor evidence' ;;
+  esac
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE daemon_intent SET desired='on';
+    UPDATE daemon_owner SET state='ready', executor_pid=$$, executor_boot_id='$boot', executor_started_at=strftime('%Y-%m-%dT%H:%M:%fZ','now');"
+  run bash "$SCRIPTS/delivery.sh" status antigravity "$TEST_PROJECT"
+  [ "${output%%$'\n'*}" = "mode: agmsgd (agmsgd delivers directly to this project's seats that have a recorded destination; no Monitor is started)" ]
+}
+
+@test "delivery status: a type that explicitly chose something other than agmsgd never reads agmsgd, even with agmsgd on and ready" {
+  mkdir -p "$TEST_SKILL_DIR/run"
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" < "$SCRIPTS/daemon/schema.sql"
+  local boot
+  case "$(uname -s)" in
+    Darwin) boot="$(sysctl -n kern.bootsessionuuid)" ;;
+    Linux) boot="$(tr -d "[:space:]" < /proc/sys/kernel/random/boot_id 2>/dev/null || sed -n "s/^btime //p" /proc/stat)" ;;
+    *) skip 'POSIX beta executor evidence' ;;
+  esac
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE daemon_intent SET desired='on';
+    UPDATE daemon_owner SET state='ready', executor_pid=$$, executor_boot_id='$boot', executor_started_at=strftime('%Y-%m-%dT%H:%M:%fZ','now');"
+  printf 'gemini\t%s\toff\n' "$(cd "$TEST_PROJECT" && pwd -P)" > "$TEST_SKILL_DIR/run/delivery-choice"
+  run bash "$SCRIPTS/delivery.sh" status gemini "$TEST_PROJECT"
+  [ "${output%%$'\n'*}" != "mode: agmsgd (agmsgd delivers directly to this project's seats that have a recorded destination; no Monitor is started)" ]
 }
 
 @test "daemon state: on Linux the boot id is the kernel boot_id, and a record holding btime is unverifiable rather than stopped" {
@@ -1256,15 +1326,40 @@ EOF
   [[ "$2" =~ grokCamelSID ]]
 }
 
-@test "session-start: falls back to GROK_SESSION_ID env when stdin lacks a session id" {
+@test "session-start: GROK_SESSION_ID in the environment exits 0 silently, even when TYPE is claude-code (#846: grok also fires Claude Code's own hooks)" {
+  # Grok Build executes ~/.claude/settings.json and <project>/.claude/settings*.json
+  # hooks IN ADDITION to its own grok-build hook/delivery path, so this script
+  # fires for a grok session too -- with TYPE still "claude-code" (baked into
+  # settings.json at delivery.sh set time, not something the hook invocation
+  # itself can tell apart). Running the Claude Code SessionStart logic for that
+  # invocation would consume Claude Code's own one-time state for this project
+  # (agmsgd-intro, the down-notice shown-once marker, the cc-instance dedup
+  # record) on behalf of a session that was never the real Claude Code session
+  # those belong to -- so the REAL Claude Code SessionStart, firing later, would
+  # then see them as already consumed and stay silent (2026-11-15 decision,
+  # superseding the GROK_SESSION_ID session-id fallback this test asserted
+  # previously).
   env AGMSG_RESOLVE_PROJECT=0 bash "$SCRIPTS/join.sh" team alice claude-code "$TEST_PROJECT" >/dev/null
   bash "$SCRIPTS/delivery.sh" set monitor claude-code "$TEST_PROJECT" >/dev/null
   run env AGMSG_RESOLVE_PROJECT=0 GROK_SESSION_ID=grokEnvSID bash "$SCRIPTS/session-start.sh" claude-code "$TEST_PROJECT" <<<'{}'
   [ "$status" -eq 0 ]
-  local cmdline
-  cmdline=$(printf '%s\n' "$output" | sed -n 's/^[[:space:]]*command: //p')
-  eval "set -- $cmdline"
-  [[ "$2" =~ grokEnvSID ]]
+  [ -z "$output" ]
+}
+
+@test "session-start: GROK_HOOK_EVENT in the environment exits 0 silently too, even with no GROK_SESSION_ID" {
+  env AGMSG_RESOLVE_PROJECT=0 bash "$SCRIPTS/join.sh" team alice claude-code "$TEST_PROJECT" >/dev/null
+  bash "$SCRIPTS/delivery.sh" set monitor claude-code "$TEST_PROJECT" >/dev/null
+  run env AGMSG_RESOLVE_PROJECT=0 GROK_HOOK_EVENT=SessionStart bash "$SCRIPTS/session-start.sh" claude-code "$TEST_PROJECT" <<<'{}'
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+}
+
+@test "session-end: GROK_SESSION_ID in the environment exits 0 without touching Claude Code's own session-end state" {
+  env AGMSG_RESOLVE_PROJECT=0 bash "$SCRIPTS/join.sh" team alice claude-code "$TEST_PROJECT" >/dev/null
+  bash "$SCRIPTS/delivery.sh" set monitor claude-code "$TEST_PROJECT" >/dev/null
+  run env AGMSG_RESOLVE_PROJECT=0 GROK_SESSION_ID=grokEnvSID bash "$SCRIPTS/session-end.sh" claude-code "$TEST_PROJECT" <<<'{}'
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
 }
 
 @test "session-start: snake_case session_id still wins over camelCase (claude-code unaffected)" {
@@ -2790,6 +2885,48 @@ JSON
   [ "$count" -eq 1 ]
 }
 
+@test "antigravity turn rules start with always_on trigger frontmatter" {
+  run bash "$SCRIPTS/delivery.sh" set turn antigravity "$TEST_PROJECT"
+  [ "$status" -eq 0 ]
+  local header
+  header="$(head -n 5 "$TEST_PROJECT/.agent/rules/agmsg.md")"
+  [ "$header" = $'---\ntrigger: always_on\n---\n\n# agmsg Integration Rule' ]
+  # Other rule-file consumers retain their own formats.
+  bash "$SCRIPTS/delivery.sh" set turn gemini "$TEST_PROJECT"
+  [ "$(head -n 1 "$TEST_PROJECT/.agent/rules/agmsg.md")" = '# agmsg Integration Rule' ]
+}
+
+@test "antigravity monitor migration accepts the legacy turn rule without frontmatter" {
+  bash "$SCRIPTS/delivery.sh" set turn antigravity "$TEST_PROJECT"
+  local file="$TEST_PROJECT/.agent/rules/agmsg.md"
+  sed '1,4d' "$file" > "$TEST_PROJECT/legacy-rule"
+  cp "$TEST_PROJECT/legacy-rule" "$file"
+  run bash "$SCRIPTS/delivery.sh" set monitor antigravity "$TEST_PROJECT"
+  [ "$status" -eq 0 ]
+  grep -qF '<!-- agmsg:antigravity:monitor -->' "$file"
+}
+
+@test "antigravity monitor migration accepts the manually prepended trigger workaround" {
+  bash "$SCRIPTS/delivery.sh" set turn antigravity "$TEST_PROJECT"
+  local file="$TEST_PROJECT/.agent/rules/agmsg.md"
+  sed '1,4d' "$file" > "$TEST_PROJECT/legacy-rule"
+  { printf '%s\n' '---' 'trigger: always_on' '---' ''; cat "$TEST_PROJECT/legacy-rule"; } > "$file"
+  run bash "$SCRIPTS/delivery.sh" set monitor antigravity "$TEST_PROJECT"
+  [ "$status" -eq 0 ]
+  grep -qF '<!-- agmsg:antigravity:monitor -->' "$file"
+}
+
+@test "antigravity monitor migration preserves custom rules with trigger frontmatter" {
+  bash "$SCRIPTS/delivery.sh" set turn antigravity "$TEST_PROJECT"
+  local file="$TEST_PROJECT/.agent/rules/agmsg.md"
+  printf '\nCustom project guidance.\n' >> "$file"
+  cp "$file" "$TEST_PROJECT/custom-rule"
+  run bash "$SCRIPTS/delivery.sh" set monitor antigravity "$TEST_PROJECT"
+  [ "$status" -ne 0 ]
+  grep -qF 'existing rule file is not in agmsg format' <<<"$output"
+  cmp "$file" "$TEST_PROJECT/custom-rule"
+}
+
 @test "antigravity supports off mode: removes rule file" {
   bash "$SCRIPTS/delivery.sh" set turn antigravity "$TEST_PROJECT"
   [ -f "$TEST_PROJECT/.agent/rules/agmsg.md" ]
@@ -2901,6 +3038,40 @@ EOF
   grep -q -- "--thread thread-123" "$log"
   grep -q -- "--app-server unix://$TEST_SKILL_DIR/run/codex-app-server.test.sock" "$log"
   grep -q -- "--inline-inbox" "$log"
+}
+
+# Codex 0.171 refuses a writable root with a symlink component (#2013).
+@test "session-start.sh for codex passes workspace roots as physical paths (#2013)" {
+  bash "$SCRIPTS/join.sh" team alice codex "$TEST_PROJECT" >/dev/null
+  _seed_role_record team alice thread-123 "$TEST_PROJECT" codex
+  local fake="$TEST_SKILL_DIR/fake-codex-bridge"
+  local log="$TEST_SKILL_DIR/fake-codex-bridge.log"
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "$AGMSG_TEST_LOG"\n' >"$fake"
+  chmod +x "$fake"
+  mkdir -p "$TEST_SKILL_DIR/real-store"
+  ln -s "$TEST_SKILL_DIR/real-store" "$TEST_SKILL_DIR/store-link"
+  mv "$TEST_SKILL_DIR/teams" "$TEST_SKILL_DIR/teams-real"
+  ln -s "$TEST_SKILL_DIR/teams-real" "$TEST_SKILL_DIR/teams"
+
+  AGMSG_CODEX_BRIDGE=1 \
+  AGMSG_STORAGE_PATH="$TEST_SKILL_DIR/store-link" \
+  AGMSG_CODEX_BRIDGE_APP_SERVER="unix://$TEST_SKILL_DIR/run/codex-app-server.test.sock" \
+  AGMSG_CODEX_BRIDGE_CMD="$fake" \
+  AGMSG_TEST_LOG="$log" \
+  CODEX_THREAD_ID="thread-123" \
+    bash "$SCRIPTS/session-start.sh" codex "$TEST_PROJECT" >/dev/null
+
+  for _ in {1..20}; do
+    [ -f "$log" ] && break
+    sleep 0.1
+  done
+
+  local real
+  real="$(cd -P "$TEST_SKILL_DIR" && pwd -P)"
+  [ -f "$log" ]
+  grep -q -- "--workspace-root $real/real-store " "$log"
+  grep -q -- "--workspace-root $real/teams-real " "$log"
+  [ -z "$(grep -F -e "store-link" -e "--workspace-root $TEST_SKILL_DIR/teams " "$log")" ]
 }
 
 @test "session-start.sh for codex writes the bridge request from a seat record alone (#1056)" {
@@ -3841,6 +4012,124 @@ JSON
   bash "$SCRIPTS/delivery.sh" set turn grok-build "$TEST_PROJECT"
   run bash "$SCRIPTS/delivery.sh" status grok-build "$TEST_PROJECT"
   [[ "$output" =~ "mode: turn" ]]
+}
+
+@test "delivery set agmsgd (grok-build): writes SessionStart/Stop real hooks, not the rule file" {
+  run env GROK_HOME="$BATS_TEST_TMPDIR/grokhome" bash "$SCRIPTS/delivery.sh" set agmsgd grok-build "$TEST_PROJECT"
+  [ "$status" -eq 0 ]
+  [ ! -e "$TEST_PROJECT/.grok/rules/agmsg.md" ]
+  [ -f "$TEST_PROJECT/.grok/hooks/agmsg.json" ]
+  grep -q "grok-session-start.sh" "$TEST_PROJECT/.grok/hooks/agmsg.json"
+  grep -q "grok-stop.sh" "$TEST_PROJECT/.grok/hooks/agmsg.json"
+}
+
+@test "delivery set agmsgd (grok-build): enables use_leader in config.toml, owned by this install" {
+  run env GROK_HOME="$BATS_TEST_TMPDIR/grokhome" bash "$SCRIPTS/delivery.sh" set agmsgd grok-build "$TEST_PROJECT"
+  [ "$status" -eq 0 ]
+  grep -qx "use_leader = true" "$BATS_TEST_TMPDIR/grokhome/config.toml"
+}
+
+@test "delivery set agmsgd (grok-build): never overwrites a use_leader the user already set" {
+  mkdir -p "$BATS_TEST_TMPDIR/grokhome"
+  printf '[cli]\nuse_leader = false\n' > "$BATS_TEST_TMPDIR/grokhome/config.toml"
+  run env GROK_HOME="$BATS_TEST_TMPDIR/grokhome" bash "$SCRIPTS/delivery.sh" set agmsgd grok-build "$TEST_PROJECT"
+  [ "$status" -eq 0 ]
+  grep -qx "use_leader = false" "$BATS_TEST_TMPDIR/grokhome/config.toml"
+}
+
+@test "delivery set agmsgd (grok-build): a kept-as-is use_leader is reported, not silently 'mode set' (real-machine review, finding B)" {
+  mkdir -p "$BATS_TEST_TMPDIR/grokhome"
+  printf '[cli]\nuse_leader = false\n' > "$BATS_TEST_TMPDIR/grokhome/config.toml"
+  run env GROK_HOME="$BATS_TEST_TMPDIR/grokhome" bash "$SCRIPTS/delivery.sh" set agmsgd grok-build "$TEST_PROJECT"
+  [ "$status" -eq 0 ]
+  echo "$output" | grep -q "already sets use_leader = false"
+  echo "$output" | grep -q "will not reach this seat"
+}
+
+@test "delivery status (grok-build): reports agmsgd once this project's own choice (run/delivery-choice) says so" {
+  env GROK_HOME="$BATS_TEST_TMPDIR/grokhome" bash "$SCRIPTS/delivery.sh" set agmsgd grok-build "$TEST_PROJECT" >/dev/null
+  # 2026-11-20 decision: run/delivery-choice (what `agmsg delivery agmsgd`
+  # itself records) is the only thing that decides "mode: agmsgd" now, not
+  # a type's own hooks/rule-file marker -- the real CLI path writes this
+  # line; this direct delivery.sh invocation does not, so it is set here to
+  # match what the real flow would have recorded.
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'grok-build\t%s\tagmsgd\n' "$(cd "$TEST_PROJECT" && pwd -P)" > "$TEST_SKILL_DIR/run/delivery-choice"
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" < "$SCRIPTS/daemon/schema.sql"
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE daemon_intent SET desired='on';"
+  run env GROK_HOME="$BATS_TEST_TMPDIR/grokhome" bash "$SCRIPTS/delivery.sh" status grok-build "$TEST_PROJECT"
+  [[ "$output" =~ "mode: agmsgd" ]]
+}
+
+@test "delivery status (grok-build): a stale hooks.json from an earlier agmsgd choice does NOT read as agmsgd once the project moved to turn" {
+  env GROK_HOME="$BATS_TEST_TMPDIR/grokhome" bash "$SCRIPTS/delivery.sh" set agmsgd grok-build "$TEST_PROJECT" >/dev/null
+  [ -f "$TEST_PROJECT/.grok/hooks/agmsg.json" ]
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'grok-build\t%s\tturn\n' "$(cd "$TEST_PROJECT" && pwd -P)" > "$TEST_SKILL_DIR/run/delivery-choice"
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" < "$SCRIPTS/daemon/schema.sql"
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE daemon_intent SET desired='on';"
+  run env GROK_HOME="$BATS_TEST_TMPDIR/grokhome" bash "$SCRIPTS/delivery.sh" status grok-build "$TEST_PROJECT"
+  refute grep -qF "mode: agmsgd" <<<"$output"
+}
+
+@test "delivery set agmsgd then turn (grok-build): tears down the real hooks AND relinquishes use_leader it added" {
+  env GROK_HOME="$BATS_TEST_TMPDIR/grokhome" bash "$SCRIPTS/delivery.sh" set agmsgd grok-build "$TEST_PROJECT" >/dev/null
+  grep -qx "use_leader = true" "$BATS_TEST_TMPDIR/grokhome/config.toml"
+  run env GROK_HOME="$BATS_TEST_TMPDIR/grokhome" bash "$SCRIPTS/delivery.sh" set turn grok-build "$TEST_PROJECT"
+  [ "$status" -eq 0 ]
+  [ -f "$TEST_PROJECT/.grok/rules/agmsg.md" ]
+  ! grep -q "use_leader" "$BATS_TEST_TMPDIR/grokhome/config.toml"
+}
+
+@test "delivery set agmsgd then turn (grok-build): .grok/hooks/agmsg.json is removed outright, not left as an emptied {} (2026-11-15 review)" {
+  env GROK_HOME="$BATS_TEST_TMPDIR/grokhome" bash "$SCRIPTS/delivery.sh" set agmsgd grok-build "$TEST_PROJECT" >/dev/null
+  [ -f "$TEST_PROJECT/.grok/hooks/agmsg.json" ]
+  run env GROK_HOME="$BATS_TEST_TMPDIR/grokhome" bash "$SCRIPTS/delivery.sh" set turn grok-build "$TEST_PROJECT"
+  [ "$status" -eq 0 ]
+  [ ! -e "$TEST_PROJECT/.grok/hooks/agmsg.json" ]
+}
+
+@test "delivery set agmsgd then off (grok-build): .grok/hooks/agmsg.json is removed outright too" {
+  env GROK_HOME="$BATS_TEST_TMPDIR/grokhome" bash "$SCRIPTS/delivery.sh" set agmsgd grok-build "$TEST_PROJECT" >/dev/null
+  run env GROK_HOME="$BATS_TEST_TMPDIR/grokhome" bash "$SCRIPTS/delivery.sh" set off grok-build "$TEST_PROJECT"
+  [ "$status" -eq 0 ]
+  [ ! -e "$TEST_PROJECT/.grok/hooks/agmsg.json" ]
+}
+
+@test "delivery set agmsgd then turn (grok-build): agmsg's own empty [cli] table header is removed too, not left orphaned (2026-11-15 review)" {
+  # No pre-existing config.toml at all: agmsg's write creates the WHOLE
+  # [cli] table, not only the key -- so opt-out must drop the header too.
+  env GROK_HOME="$BATS_TEST_TMPDIR/grokhome" bash "$SCRIPTS/delivery.sh" set agmsgd grok-build "$TEST_PROJECT" >/dev/null
+  grep -qx "\[cli\]" "$BATS_TEST_TMPDIR/grokhome/config.toml"
+  run env GROK_HOME="$BATS_TEST_TMPDIR/grokhome" bash "$SCRIPTS/delivery.sh" set turn grok-build "$TEST_PROJECT"
+  [ "$status" -eq 0 ]
+  ! grep -q "\[cli\]" "$BATS_TEST_TMPDIR/grokhome/config.toml"
+}
+
+@test "delivery set agmsgd then turn (grok-build): a [cli] table that pre-existed (another key) keeps its header and that key" {
+  mkdir -p "$BATS_TEST_TMPDIR/grokhome"
+  printf '[cli]\nmodel = "grok-4"\n' > "$BATS_TEST_TMPDIR/grokhome/config.toml"
+  env GROK_HOME="$BATS_TEST_TMPDIR/grokhome" bash "$SCRIPTS/delivery.sh" set agmsgd grok-build "$TEST_PROJECT" >/dev/null
+  run env GROK_HOME="$BATS_TEST_TMPDIR/grokhome" bash "$SCRIPTS/delivery.sh" set turn grok-build "$TEST_PROJECT"
+  [ "$status" -eq 0 ]
+  grep -qx "\[cli\]" "$BATS_TEST_TMPDIR/grokhome/config.toml"
+  grep -qx 'model = "grok-4"' "$BATS_TEST_TMPDIR/grokhome/config.toml"
+  ! grep -q "use_leader" "$BATS_TEST_TMPDIR/grokhome/config.toml"
+}
+
+@test "delivery set agmsgd then off (grok-build): leaves a user-set use_leader alone on the way out" {
+  mkdir -p "$BATS_TEST_TMPDIR/grokhome"
+  printf '[cli]\nuse_leader = true\n' > "$BATS_TEST_TMPDIR/grokhome/config.toml"
+  # agmsg never WROTE this value (it was already true), so it never owns it.
+  env GROK_HOME="$BATS_TEST_TMPDIR/grokhome" bash "$SCRIPTS/delivery.sh" set agmsgd grok-build "$TEST_PROJECT" >/dev/null
+  run env GROK_HOME="$BATS_TEST_TMPDIR/grokhome" bash "$SCRIPTS/delivery.sh" set off grok-build "$TEST_PROJECT"
+  [ "$status" -eq 0 ]
+  grep -qx "use_leader = true" "$BATS_TEST_TMPDIR/grokhome/config.toml"
+}
+
+@test "delivery set both (grok-build): still rejected with agmsgd also in delivery_modes" {
+  run bash "$SCRIPTS/delivery.sh" set both grok-build "$TEST_PROJECT"
+  [ "$status" -ne 0 ]
 }
 
 @test "delivery status (codex): a recorded seat makes \"not running\" mean the process (#579)" {
